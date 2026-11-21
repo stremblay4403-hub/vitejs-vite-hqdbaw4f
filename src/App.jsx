@@ -12500,6 +12500,19 @@ function AppInner() {
   }
   successeursViewImplRef.current = SuccesseursView;
 
+  // Coordonnées du panneau dans le viewport visible (clavier et zoom iOS inclus).
+  function getQueuePanelPosition(rect, viewport) {
+    const gap = 12;
+    const width = Math.max(0, Math.min(320, viewport.width - gap * 2));
+    const left = Math.max(viewport.left + gap, Math.min(rect.right - width, viewport.left + viewport.width - width - gap));
+    const below = Math.max(0, viewport.top + viewport.height - rect.bottom - gap - 6);
+    const above = Math.max(0, rect.top - viewport.top - gap - 6);
+    const maxHeight = Math.max(0, Math.min(viewport.height * 0.7, Math.max(below, above)));
+    const opensAbove = below < Math.min(220, viewport.height * 0.4) && above > below;
+    return { left, width, maxHeight: Math.min(maxHeight, opensAbove ? above : below),
+      ...(opensAbove ? { bottom: Math.max(gap, viewport.layoutHeight - rect.top + 6) } : { top: Math.max(viewport.top + gap, rect.bottom + 6) }) };
+  }
+
   function AddCarButton({ leagueName }) {
     const [adding, setAdding] = React.useState(false);
     const [newName, setNewName] = React.useState('');
@@ -12523,6 +12536,34 @@ function AppInner() {
     const [queueOpen, setQueueOpen] = React.useState(false);
     const queueBtnRef = React.useRef(null);
     const [queuePos, setQueuePos] = React.useState(null);
+
+    React.useLayoutEffect(() => {
+      if (!queueOpen) return;
+      function updatePosition() {
+        if (!queueBtnRef.current) return;
+        const visual = window.visualViewport;
+        const next = getQueuePanelPosition(queueBtnRef.current.getBoundingClientRect(), {
+          left: visual?.offsetLeft || 0, top: visual?.offsetTop || 0,
+          width: visual?.width || document.documentElement.clientWidth,
+          height: visual?.height || window.innerHeight, layoutHeight: window.innerHeight,
+        });
+        setQueuePos(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+      }
+      function onKeyDown(event) { if (event.key === 'Escape') setQueueOpen(false); }
+      updatePosition();
+      window.addEventListener('resize', updatePosition);
+      window.addEventListener('scroll', updatePosition, true);
+      window.addEventListener('keydown', onKeyDown);
+      window.visualViewport?.addEventListener('resize', updatePosition);
+      window.visualViewport?.addEventListener('scroll', updatePosition);
+      return () => {
+        window.removeEventListener('resize', updatePosition);
+        window.removeEventListener('scroll', updatePosition, true);
+        window.removeEventListener('keydown', onKeyDown);
+        window.visualViewport?.removeEventListener('resize', updatePosition);
+        window.visualViewport?.removeEventListener('scroll', updatePosition);
+      };
+    }, [queueOpen]);
 
     const league = currentSeason.leagues[leagueName];
     const hasStarted = (league?.matches || []).length > 0;
@@ -12645,19 +12686,14 @@ function AppInner() {
       <div style={{ display:'flex', gap:8, alignItems:'center', marginLeft:'auto', flexWrap:'wrap', position:'relative' }}>
         {/* File d'attente — toujours consultable, même avant qu'un match soit joué */}
         <div style={{ position:'relative' }}>
-          <button ref={queueBtnRef} className="btn btn-dark btn-sm" style={{ fontSize:12 }} onClick={() => {
-            if (!queueOpen && queueBtnRef.current) {
-              const r = queueBtnRef.current.getBoundingClientRect();
-              setQueuePos({ top: r.bottom + 6, right: window.innerWidth - r.right });
-            }
-            setQueueOpen(o => !o);
-          }}>
+          <button ref={queueBtnRef} className="btn btn-dark btn-sm" style={{ fontSize:12 }}
+            aria-expanded={queueOpen} onClick={() => setQueueOpen(open => !open)}>
             🕐 File d'attente{queue.length > 0 ? ` (${queue.length})` : ''}
           </button>
           {queueOpen && queuePos && ReactDOM.createPortal((
             <>
               <div style={{ position:'fixed', inset:0, zIndex:2000 }} onClick={() => setQueueOpen(false)} />
-              <div style={{ position:'fixed', top:queuePos.top, right:queuePos.right, zIndex:2001, background:'var(--dark2)', border:'1px solid var(--gold-dim)', borderRadius:6, minWidth:240, maxHeight:'70vh', overflowY:'auto', boxShadow:'var(--shadow-lg)', padding:8 }}
+              <div style={{ position:'fixed', ...queuePos, zIndex:2001, boxSizing:'border-box', background:'var(--dark2)', border:'1px solid var(--gold-dim)', borderRadius:10, minWidth:0, overflowY:'auto', overflowX:'hidden', overscrollBehavior:'contain', boxShadow:'var(--shadow-lg)', padding:8 }}
                 onClick={e => e.stopPropagation()}>
               <div style={{ fontSize:10, color:'var(--gold-dim)', letterSpacing:1, padding:'2px 4px 6px', fontFamily:"'Bebas Neue',sans-serif" }}>ARRIVE DANS {leagueName.toUpperCase()} LA SAISON PROCHAINE</div>
               {queue.length === 0 && (
@@ -12696,7 +12732,7 @@ function AppInner() {
                         placeholder="Marque (optionnel)"
                         value={queueBrand}
                         onChange={e => setQueueBrand(e.target.value)}
-                        style={{ fontSize:16, flex:1 }}
+                        style={{ fontSize:16, flex:1, minWidth:0 }}
                       />
                       <label style={photoBtnStyle} title="Choisir une photo">
                         {queuePhotoPreview ? <img src={queuePhotoPreview} alt="" style={{ width:'100%', height:'100%', objectFit:'cover' }} /> : '📷'}
