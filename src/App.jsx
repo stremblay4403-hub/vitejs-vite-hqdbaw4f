@@ -5023,13 +5023,6 @@ function CatalogAudit({ entries, ready, onProfile, onBrand, onCountry, onPhoto }
   );
 }
 
-function LeagueCatalogQueueForm({ season, latestSeason, brands, photos, brandCountries, ready, isLatest, onAdd, onProfile, defaultLeague }) {
-  const entries = React.useMemo(() => catalogEntries(latestSeason, brands, photos, brandCountries),
-    [latestSeason, brands, photos, brandCountries]);
-  return <CatalogQueueForm season={season} ready={ready} isLatest={isLatest} onAdd={onAdd}
-    entries={entries} onProfile={onProfile} defaultLeague={defaultLeague} />;
-}
-
 function CatalogQueueForm({ season, ready, isLatest, onAdd, entries, onProfile, defaultLeague = '' }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
@@ -12514,6 +12507,11 @@ function AppInner() {
     const [newPhotoFile, setNewPhotoFile] = React.useState(null);
     const [newPhotoPreview, setNewPhotoPreview] = React.useState('');
     const [savingNew, setSavingNew] = React.useState(false);
+    const [newError, setNewError] = React.useState('');
+    const [newNotice, setNewNotice] = React.useState('');
+    const newPhotoInputRef = React.useRef(null);
+    const newPendingRef = React.useRef(false);
+    const newFormId = React.useId();
 
     const [addingQueue, setAddingQueue] = React.useState(false);
     const [queueName, setQueueName] = React.useState('');
@@ -12538,33 +12536,65 @@ function AppInner() {
       reader.readAsDataURL(file);
     }
 
-    async function handleAdd() {
+    async function handleAdd(event) {
+      event?.preventDefault();
+      if (newPendingRef.current) return;
       const name = newName.trim();
+      const brand = newBrand.trim();
       if (!name) return;
-      if (league.cars.some(c => c.name.toLowerCase() === name.toLowerCase())) {
-        alert(`"${name}" existe déjà dans ${leagueName} !`);
-        return;
+      const seasonNum = currentSeason.season;
+      const sameName = car => car.name.toLowerCase() === name.toLowerCase();
+      function getTarget(state) {
+        const season = state?.seasons?.[state.currentSeasonIdx];
+        if (season?.season !== seasonNum || state.currentSeasonIdx !== state.seasons.length - 1) return null;
+        return season.leagues?.[leagueName];
       }
-      setSavingNew(true);
-      const id = genId();
-      let photoUrl = null;
-      if (newPhotoFile) {
-        try { photoUrl = await uploadToCloudinary(newPhotoFile); }
-        catch (e) { console.warn('Upload photo échoué:', e); }
+      function checkTarget() {
+        if (isPublicModeRef.current || !loaded || !firebaseReadyRef.current || !readyToSave() || syncStatus === 'conflict') {
+          throw new Error('Attends la synchronisation Firebase avant d’ajouter une voiture.');
+        }
+        const target = getTarget(dbRef.current);
+        if (!target) throw new Error('La saison a changé. Reviens à la saison en cours.');
+        if ((target.matches || []).length > 0) throw new Error('Un match a déjà été joué : l’ajout direct est verrouillé. Utilise la file d’attente.');
+        if (target.cars.some(sameName)) throw new Error('Cette voiture existe déjà dans ' + leagueName + '.');
       }
-      setDb(prev => {
-        const next = { ...prev, seasons: prev.seasons.map((s, i) => i === prev.currentSeasonIdx ? JSON.parse(JSON.stringify(s)) : s) };
-        const league = next.seasons[next.currentSeasonIdx].leagues[leagueName];
-        if (!league) return prev;
-        if (league.cars.some(c => c.name.toLowerCase() === name.toLowerCase())) return prev;
-        league.cars.push({ id, name });
-        return next;
-      });
-      if (photoUrl) setCarPhoto(id, photoUrl);
-      if (newBrand.trim()) setCarBrand(id, newBrand.trim());
-      setNewName(''); setNewBrand(''); setNewPhotoFile(null); setNewPhotoPreview('');
-      setSavingNew(false);
-      setAdding(false);
+      newPendingRef.current = true;
+      setSavingNew(true); setNewError(''); setNewNotice('');
+      try {
+        checkTarget();
+        let photoUrl;
+        if (newPhotoFile) {
+          photoUrl = await uploadToCloudinary(newPhotoFile);
+          if (!photoUrl) throw new Error('La photo n’a pas été envoyée. Réessaie ou retire-la pour continuer sans photo.');
+        }
+        checkTarget();
+        const id = genId();
+        const timestamp = Date.now();
+        ReactDOM.flushSync(() => {
+          setDb(prev => {
+            const target = getTarget(prev);
+            if (!target || isPublicModeRef.current || (target.matches || []).length > 0 || target.cars.some(sameName)) return prev;
+            const seasons = prev.seasons.slice();
+            const season = seasons[prev.currentSeasonIdx];
+            seasons[prev.currentSeasonIdx] = { ...season, leagues: { ...season.leagues,
+              [leagueName]: { ...target, cars: [...target.cars, { id, name }] },
+            } };
+            return { ...prev, seasons,
+              ...(brand ? { brands: { ...prev.brands, [id]: brand } } : {}),
+              ...(photoUrl ? { photos: { ...prev.photos, [id]: photoUrl }, photoTimes: { ...prev.photoTimes, [id]: timestamp } } : {}),
+            };
+          });
+        });
+        if (!getTarget(dbRef.current)?.cars?.some(car => car.id === id)) {
+          throw new Error('L’ajout n’a pas été enregistré. Vérifie la ligue avant de réessayer.');
+        }
+        setNewName(''); setNewBrand(''); setNewPhotoFile(null); setNewPhotoPreview('');
+        setAdding(false); setNewNotice(name + ' : ajoutée à ' + leagueName + ' pour cette saison.');
+      } catch (error) {
+        setNewError(error.message || 'Impossible d’ajouter la voiture. Réessaie.');
+      } finally {
+        newPendingRef.current = false; setSavingNew(false);
+      }
     }
 
     // Ajoute une voiture à la file d'attente — elle rejoindra la ligue à la création de la saison suivante
@@ -12688,39 +12718,52 @@ function AppInner() {
           ), document.body)}
         </div>
 
-        {/* Ajout pour cette saison — bloqué dès qu'un match est joué */}
-        {hasStarted ? (
-          <button className="btn btn-sm" disabled style={{ fontSize:12,opacity:0.4,cursor:'not-allowed' }} title="Impossible d'ajouter une voiture en cours de saison — utilise la file d'attente pour la saison suivante">
-            🔒 Ajouter une voiture
-          </button>
-        ) : !adding ? (
-          <button className="btn btn-sm" onClick={() => { if(!isPublicMode) setAdding(true); }} style={{ fontSize:12, display: isPublicMode ? 'none' : 'inline-flex' }}>
-            ➕ Ajouter une voiture
-          </button>
-        ) : (
-          <div style={{ display:'flex', gap:6, alignItems:'center' }}>
-            <input
-              autoFocus
-              placeholder="Nom de la voiture..."
-              value={newName}
-              onChange={e => setNewName(e.target.value)}
-              onKeyDown={e => { if (e.key === 'Escape') setAdding(false); }}
-              style={{ width:150,fontSize:16 }}
-            />
-            <input
-              placeholder="Marque"
-              value={newBrand}
-              onChange={e => setNewBrand(e.target.value)}
-              style={{ width:100,fontSize:16 }}
-            />
-            <label style={photoBtnStyle} title="Choisir une photo">
-              {newPhotoPreview ? <img src={newPhotoPreview} alt="" style={{ width:'100%', height:'100%', objectFit:'cover' }} /> : '📷'}
-              <input type="file" accept="image/*" style={{ display:'none' }} onChange={e => pickPhoto(e.target.files[0], setNewPhotoFile, setNewPhotoPreview)} />
+        {/* Le bouton existant ouvre le formulaire d’ajout direct, jamais la file d’attente. */}
+        {!isPublicMode && <button type="button" className="btn btn-gold" aria-expanded={adding && !hasStarted}
+          aria-controls={newFormId} disabled={hasStarted || savingNew}
+          title={hasStarted ? 'Ajout verrouillé après le premier match. Utilise la file d’attente.' : 'Ajouter à cette ligue pour la saison en cours'}
+          style={{ minHeight:44, opacity:hasStarted ? 0.45 : 1, cursor:hasStarted ? 'not-allowed' : 'pointer' }}
+          onClick={() => { setAdding(value => !value); setNewError(''); setNewNotice(''); }}>
+          {hasStarted ? '🔒 Ajouter une voiture' : adding ? 'Fermer le formulaire' : '＋ Ajouter une voiture'}
+        </button>}
+        {!isPublicMode && newNotice && <p role="status" style={{ flexBasis:'100%', color:'var(--green)', margin:0 }}>{newNotice}</p>}
+        {!isPublicMode && newError && <p role="alert" style={{ flexBasis:'100%', color:'var(--red)', margin:0 }}>{newError}</p>}
+        {!isPublicMode && adding && !hasStarted && <form id={newFormId} onSubmit={handleAdd}
+          style={{ flexBasis:'100%', width:'100%', maxWidth:620, minWidth:0, border:'1px solid var(--gold-dim)', borderRadius:12, background:'var(--dark2)', padding:14 }}>
+          <fieldset disabled={savingNew} style={{ border:0, padding:0, margin:0, display:'grid', gap:12, minWidth:0 }}>
+            <label style={{ display:'grid', gap:8 }}>
+              Photo (facultative)
+              <button type="button" onClick={() => newPhotoInputRef.current?.click()}
+                style={{ width:'100%', aspectRatio:'16 / 9', padding:0, overflow:'hidden', border:'1px dashed var(--gold-dim)', borderRadius:8, background:'var(--dark3)', color:'var(--text)', cursor:'pointer', fontSize:16 }}>
+                {newPhotoPreview ? <img src={newPhotoPreview} alt="Aperçu de la voiture — toucher pour changer" style={{ display:'block', width:'100%', height:'100%', objectFit:'contain' }} /> : '📷 Choisir une photo'}
+              </button>
+              <input ref={newPhotoInputRef} type="file" accept="image/*" aria-label="Photo de la voiture" style={{ display:'none' }}
+                onChange={event => pickPhoto(event.target.files?.[0], setNewPhotoFile, setNewPhotoPreview)} />
             </label>
-            <button className="btn btn-sm btn-green" onClick={handleAdd} style={{ fontSize:12 }} disabled={savingNew}>{savingNew ? '⏳' : '✓'}</button>
-            <button className="btn btn-sm" onClick={() => { setAdding(false); setNewName(''); setNewBrand(''); setNewPhotoFile(null); setNewPhotoPreview(''); }} style={{ fontSize:12 }}>✕</button>
-          </div>
-        )}
+            {newPhotoPreview && <button type="button" className="btn btn-dark btn-sm" onClick={() => {
+              setNewPhotoFile(null); setNewPhotoPreview(''); if (newPhotoInputRef.current) newPhotoInputRef.current.value = '';
+            }}>Retirer la photo</button>}
+            <label style={{ display:'grid', gap:6 }}>Nom du modèle
+              <input required placeholder="Ex. C4" value={newName} onChange={event => setNewName(event.target.value)} style={{ minWidth:0, width:'100%', minHeight:44, fontSize:16 }} />
+            </label>
+            <div style={{ display:'flex', flexWrap:'wrap', gap:12 }}>
+              <label style={{ display:'grid', gap:6, flex:'1 1 180px', minWidth:0 }}>Marque (facultative)
+                <input placeholder="Ex. Citroën" value={newBrand} onChange={event => setNewBrand(event.target.value)} style={{ minWidth:0, width:'100%', minHeight:44, fontSize:16 }} />
+              </label>
+              <label style={{ display:'grid', gap:6, flex:'1 1 160px', minWidth:0 }}>Ligue
+                <input readOnly value={leagueName} style={{ minWidth:0, width:'100%', minHeight:44, fontSize:16 }} />
+              </label>
+            </div>
+            <small style={{ color:'var(--text-dim)' }}>Ajout pour cette saison, disponible uniquement avant le premier match de cette ligue.</small>
+            <div style={{ display:'flex', flexWrap:'wrap', gap:8 }}>
+              <button type="submit" className="btn btn-green" disabled={savingNew || hasStarted || !newName.trim()} style={{ minHeight:44 }}>
+                {savingNew ? 'Ajout en cours…' : 'Ajouter à ' + leagueName}
+              </button>
+              <button type="button" className="btn btn-dark" onClick={() => { setAdding(false); setNewError(''); }} style={{ minHeight:44 }}>Annuler</button>
+            </div>
+          </fieldset>
+        </form>}
+
       </div>
     );
   }
@@ -14805,7 +14848,6 @@ function AppInner() {
     return (
       <div>
         {renderAuxLeagueHeading(leagueName)}
-        {renderLeagueQueueForm(leagueName)}
         <div className="tabs" style={{ background:'var(--dark3)',borderBottom:'1px solid var(--border)' }}>
           <button className={`tab ${subTab === 'classement' ? 'active' : ''}`} onClick={() => setSubTab('classement')}>📊 Classement</button>
           <button className={`tab ${subTab === 'matchs' ? 'active' : ''}`} onClick={() => setSubTab('matchs')}>⚽ Matchs ({playedCount}/{totalCount})</button>
@@ -15025,7 +15067,6 @@ function AppInner() {
     return (
       <div>
         {renderAuxLeagueHeading(leagueName)}
-        {renderLeagueQueueForm(leagueName)}
         <div className="tabs" style={{ background:'var(--dark3)',borderBottom:'1px solid var(--border)' }}>
           <button className={`tab ${subTab === 'classement' ? 'active' : ''}`} onClick={() => setSubTab('classement')}>📊 Classement</button>
           <button className={`tab ${subTab === 'matchs' ? 'active' : ''}`} onClick={() => setSubTab('matchs')}>⚽ Matchs ({playedCount}/{totalCount})</button>
@@ -15453,7 +15494,6 @@ function AppInner() {
     return (
       <div>
         {renderAuxLeagueHeading(leagueName)}
-        {renderLeagueQueueForm(leagueName)}
         <div className="tabs" style={{ background:'var(--dark3)',borderBottom:'1px solid var(--border)' }}>
           <button className={`tab ${subTab === 'classement' ? 'active' : ''}`} onClick={() => setSubTab('classement')}>📊 Classement</button>
           <button className={`tab ${subTab === 'matchs' ? 'active' : ''}`} onClick={() => setSubTab('matchs')}>⚽ Matchs ({playedCount}/{totalCount})</button>
@@ -15622,16 +15662,6 @@ function AppInner() {
 
   function currentCatalogEntries(state) {
     return catalogEntries(state?.seasons?.at(-1), state?.brands, state?.photos, state?.brandCountries);
-  }
-
-  function renderLeagueQueueForm(leagueName) {
-    if (isPublicMode) return null;
-    return <LeagueCatalogQueueForm key={JSON.stringify([currentSeason.season, leagueName])}
-      season={currentSeason} latestSeason={db.seasons.at(-1)}
-      brands={db.brands} photos={db.photos} brandCountries={db.brandCountries}
-      ready={loaded && firebaseReadyRef.current && readyToSave() && syncStatusState !== 'conflict'}
-      isLatest={db.currentSeasonIdx === db.seasons.length - 1}
-      onAdd={addCatalogQueueCar} onProfile={openCatalogEntry} defaultLeague={leagueName} />;
   }
 
   function openCatalogEntry(entry) {
