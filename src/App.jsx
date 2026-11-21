@@ -5023,11 +5023,18 @@ function CatalogAudit({ entries, ready, onProfile, onBrand, onCountry, onPhoto }
   );
 }
 
-function CatalogQueueForm({ season, ready, isLatest, onAdd, entries, onProfile }) {
+function LeagueCatalogQueueForm({ season, latestSeason, brands, photos, brandCountries, ready, isLatest, onAdd, onProfile, defaultLeague }) {
+  const entries = React.useMemo(() => catalogEntries(latestSeason, brands, photos, brandCountries),
+    [latestSeason, brands, photos, brandCountries]);
+  return <CatalogQueueForm season={season} ready={ready} isLatest={isLatest} onAdd={onAdd}
+    entries={entries} onProfile={onProfile} defaultLeague={defaultLeague} />;
+}
+
+function CatalogQueueForm({ season, ready, isLatest, onAdd, entries, onProfile, defaultLeague = '' }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
   const [brand, setBrand] = useState('');
-  const [league, setLeague] = useState('');
+  const [league, setLeague] = useState(defaultLeague);
   const [file, setFile] = useState(null);
   const [preview, setPreview] = useState('');
   const [busy, setBusy] = useState(false);
@@ -5039,6 +5046,7 @@ function CatalogQueueForm({ season, ready, isLatest, onAdd, entries, onProfile }
   const confirmed = !confirmationKey || confirmedKey === confirmationKey;
   const pending = useRef(false);
   const photoInputRef = useRef(null);
+  const formId = React.useId();
 
   useEffect(() => {
     if (!file) { setPreview(''); return; }
@@ -5048,7 +5056,7 @@ function CatalogQueueForm({ season, ready, isLatest, onAdd, entries, onProfile }
   }, [file]);
 
   function reset() {
-    setName(''); setBrand(''); setLeague(''); setFile(null); setError(''); setConfirmedKey('');
+    setName(''); setBrand(''); setLeague(defaultLeague); setFile(null); setError(''); setConfirmedKey('');
   }
 
   async function submit(e) {
@@ -5076,13 +5084,13 @@ function CatalogQueueForm({ season, ready, isLatest, onAdd, entries, onProfile }
   return (
     <section style={{ margin:'0 0 16px', maxWidth:620 }}>
       <button type="button" className="btn btn-gold" style={{ minHeight:44 }}
-        aria-expanded={open} aria-controls="catalog-queue-form"
+        aria-expanded={open} aria-controls={formId}
         disabled={busy} onClick={() => { setOpen(!open); setNotice(''); }}>
         {open ? 'Fermer le formulaire' : '＋ Ajouter une voiture'}
       </button>
       {notice && <p role="status" style={{ margin:'10px 0', color:'var(--green)' }}>{notice}</p>}
       {open && (
-        <form id="catalog-queue-form" onSubmit={submit}
+        <form id={formId} onSubmit={submit}
           style={{ padding:14, marginTop:10, border:'1px solid var(--gold-dim)', borderRadius:12, background:'var(--dark2)' }}>
           <fieldset disabled={busy} style={{ display:'grid', gap:12, border:0, padding:0, margin:0, minWidth:0 }}>
             <div style={{ display:'grid', gap:7 }}>
@@ -14797,6 +14805,7 @@ function AppInner() {
     return (
       <div>
         {renderAuxLeagueHeading(leagueName)}
+        {renderLeagueQueueForm(leagueName)}
         <div className="tabs" style={{ background:'var(--dark3)',borderBottom:'1px solid var(--border)' }}>
           <button className={`tab ${subTab === 'classement' ? 'active' : ''}`} onClick={() => setSubTab('classement')}>📊 Classement</button>
           <button className={`tab ${subTab === 'matchs' ? 'active' : ''}`} onClick={() => setSubTab('matchs')}>⚽ Matchs ({playedCount}/{totalCount})</button>
@@ -15016,6 +15025,7 @@ function AppInner() {
     return (
       <div>
         {renderAuxLeagueHeading(leagueName)}
+        {renderLeagueQueueForm(leagueName)}
         <div className="tabs" style={{ background:'var(--dark3)',borderBottom:'1px solid var(--border)' }}>
           <button className={`tab ${subTab === 'classement' ? 'active' : ''}`} onClick={() => setSubTab('classement')}>📊 Classement</button>
           <button className={`tab ${subTab === 'matchs' ? 'active' : ''}`} onClick={() => setSubTab('matchs')}>⚽ Matchs ({playedCount}/{totalCount})</button>
@@ -15443,6 +15453,7 @@ function AppInner() {
     return (
       <div>
         {renderAuxLeagueHeading(leagueName)}
+        {renderLeagueQueueForm(leagueName)}
         <div className="tabs" style={{ background:'var(--dark3)',borderBottom:'1px solid var(--border)' }}>
           <button className={`tab ${subTab === 'classement' ? 'active' : ''}`} onClick={() => setSubTab('classement')}>📊 Classement</button>
           <button className={`tab ${subTab === 'matchs' ? 'active' : ''}`} onClick={() => setSubTab('matchs')}>⚽ Matchs ({playedCount}/{totalCount})</button>
@@ -15611,6 +15622,16 @@ function AppInner() {
 
   function currentCatalogEntries(state) {
     return catalogEntries(state?.seasons?.at(-1), state?.brands, state?.photos, state?.brandCountries);
+  }
+
+  function renderLeagueQueueForm(leagueName) {
+    if (isPublicMode) return null;
+    return <LeagueCatalogQueueForm key={JSON.stringify([currentSeason.season, leagueName])}
+      season={currentSeason} latestSeason={db.seasons.at(-1)}
+      brands={db.brands} photos={db.photos} brandCountries={db.brandCountries}
+      ready={loaded && firebaseReadyRef.current && readyToSave() && syncStatusState !== 'conflict'}
+      isLatest={db.currentSeasonIdx === db.seasons.length - 1}
+      onAdd={addCatalogQueueCar} onProfile={openCatalogEntry} defaultLeague={leagueName} />;
   }
 
   function openCatalogEntry(entry) {
