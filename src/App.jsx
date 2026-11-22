@@ -5187,17 +5187,49 @@ function summarizeLeagueBrands(cars, brands, group) {
   return { total, missing, rows };
 }
 
-function LeagueBrandButton({ leagueName, season, cars, brands, group, getCountry, onOpenProfile }) {
+// Bilan en lecture seule : seules les destinations réellement présentes en S+1 comptent.
+function finalizedLeagueBrandMovements(leagueName, season, cars, nextSeason) {
+  if (!AUXILIARY_LEAGUES.includes(leagueName) || nextSeason?.season !== season + 1) return null;
+  const tier = name => LEAGUES.includes(name) ? 0 : name === 'Successeurs' ? 1
+    : /^Actuelles (?:[1-9]|1[0-2])$/.test(name) ? 2 : AUXILIARY_LEAGUES.indexOf(name) + 3;
+  const destinations = new Map();
+  for (const [name, league] of Object.entries(nextSeason.leagues || {})) {
+    if (!LEAGUES.includes(name) && !AUXILIARY_LEAGUES.includes(name)) continue;
+    for (const car of league.cars || []) {
+      if (!destinations.has(car.id)) destinations.set(car.id, new Set());
+      destinations.get(car.id).add(name);
+    }
+  }
+  const promoted = [], relegated = [];
+  let unresolved = 0;
+  for (const car of cars) {
+    const names = destinations.get(car.id);
+    // Ne pas deviner un mouvement à partir d'un nom ou d'une fiche absente/dupliquée.
+    if (!names || names.size !== 1) { unresolved++; continue; }
+    const destination = [...names][0];
+    if (tier(destination) < tier(leagueName)) promoted.push({ ...car, destination });
+    if (tier(destination) > tier(leagueName)) relegated.push({ ...car, destination });
+  }
+  return { promoted, relegated, unresolved };
+}
+
+function LeagueBrandButton({ leagueName, season, cars, brands, group, getCountry, onOpenProfile, nextSeason }) {
   const [show, setShow] = useState(false);
+  const [movementTab, setMovementTab] = useState('all');
   const dialogRef = useRef(null);
   const dialogId = React.useId();
   const context = group == null ? leagueName : `${leagueName} — Groupe ${group + 1}`;
-  const summary = show ? summarizeLeagueBrands(cars, brands, group) : null;
+  const movements = React.useMemo(() => show && group == null
+    ? finalizedLeagueBrandMovements(leagueName, season, cars, nextSeason) : null,
+    [show, group, leagueName, season, cars, nextSeason]);
+  const activeTab = movements ? movementTab : 'all';
+  const selectedCars = activeTab === 'promoted' ? movements.promoted : activeTab === 'relegated' ? movements.relegated : cars;
+  const summary = show ? summarizeLeagueBrands(selectedCars, brands, group) : null;
   return (
     <>
       <button type="button" className="league-brand-button" aria-haspopup="dialog" aria-controls={dialogId}
         aria-label={`Répartition des marques : ${context}`}
-        onClick={() => { dialogRef.current.showModal(); setShow(true); }}>
+        onClick={() => { setMovementTab('all'); dialogRef.current.showModal(); setShow(true); }}>
         <span aria-hidden="true">▥</span> Marques
       </button>
       <dialog ref={dialogRef} id={dialogId} className="league-brand-dialog" aria-labelledby={`${dialogId}-title`} aria-describedby={`${dialogId}-context`}
@@ -5209,6 +5241,21 @@ function LeagueBrandButton({ leagueName, season, cars, brands, group, getCountry
           </div>
           <button type="button" className="btn btn-dark btn-sm" autoFocus onClick={() => dialogRef.current.close()}>Fermer</button>
         </div>
+        {show && group == null && AUXILIARY_LEAGUES.includes(leagueName) && (movements ? (
+          <div role="group" aria-label="Répartition par mouvement" style={{ display:'flex', gap:8, flexWrap:'wrap', padding:'12px 16px 0' }}>
+            {[
+              ['all', 'Toutes', cars.length],
+              ['promoted', '▲ Promues', movements.promoted.length],
+              ['relegated', '⬇ Reléguées', movements.relegated.length],
+            ].map(([key, label, count]) => <button key={key} type="button" aria-pressed={activeTab === key}
+              className={'btn btn-sm ' + (activeTab === key ? 'btn-gold' : 'btn-dark')}
+              style={{ minHeight:44, flex:'1 1 100px' }} onClick={() => setMovementTab(key)}>{label} ({count})</button>)}
+          </div>
+        ) : <p className="league-brand-summary" style={{ fontSize:13 }}>Le bilan des promotions et relégations sera disponible après le passage à la saison suivante, une fois les mouvements appliqués.</p>)}
+        {movements && activeTab !== 'all' && <p className="league-brand-summary" style={{ fontSize:13 }}>
+          Mouvements de S{season} vers S{season + 1} · voitures {activeTab === 'promoted' ? 'promues depuis' : 'reléguées depuis'} {leagueName}.
+          {movements.unresolved > 0 && ` ${movements.unresolved} voiture(s) sans destination unique enregistrée : exclue(s) du bilan.`}
+        </p>}
         {summary && (summary.total ? (
           <>
             <p className="league-brand-summary">{summary.total} voiture{summary.total !== 1 ? 's' : ''} · {summary.rows.length} marque{summary.rows.length !== 1 ? 's' : ''}</p>
@@ -5230,7 +5277,7 @@ function LeagueBrandButton({ leagueName, season, cars, brands, group, getCountry
                             dialogRef.current.close();
                             onOpenProfile({ leagueName, carId: car.id });
                           }}>
-                            <span>{car.name}</span><small>Profil →</small>
+                            <span>{car.name}{car.destination && activeTab !== 'all' && <small style={{ display:'block' }}>→ {car.destination}</small>}</span><small>Profil →</small>
                           </button>
                         </li>
                       ))}
@@ -5241,7 +5288,7 @@ function LeagueBrandButton({ leagueName, season, cars, brands, group, getCountry
               {summary.missing > 0 && <li className="league-brand-row"><span>Marque non renseignée</span><strong className="league-brand-count">{summary.missing}</strong></li>}
             </ul>
           </>
-        ) : <p className="league-brand-summary" style={{ paddingBottom:14 }}>Aucune voiture inscrite.</p>)}
+        ) : <p className="league-brand-summary" style={{ paddingBottom:14 }}>{activeTab === 'promoted' ? 'Aucune voiture promue.' : activeTab === 'relegated' ? 'Aucune voiture reléguée.' : 'Aucune voiture inscrite.'}</p>)}
       </dialog>
     </>
   );
@@ -8545,6 +8592,7 @@ function AppInner() {
     return <LeagueBrandButton key={JSON.stringify([currentSeason.season, leagueName, group])}
       season={currentSeason.season} leagueName={leagueName} group={group}
       cars={currentSeason.leagues[leagueName]?.cars || []} brands={db.brands}
+      nextSeason={db.seasons.find(candidate => candidate.season === currentSeason.season + 1)}
       getCountry={getBrandCountry} onOpenProfile={openProfileCar} />;
   }
 
