@@ -1309,6 +1309,12 @@ function roundRobinMatchups(cars) {
   return matches;
 }
 
+// Départage commun au classement, aux têtes de série et au badge Z.
+// Égalité parfaite : le tri stable conserve l’ordre des groupes utilisé en playoffs.
+function compareSeasonStandings(a, b) {
+  return b.pts - a.pts || (b.gf - b.ga) - (a.gf - a.ga) || b.gf - a.gf;
+}
+
 function computeStandings(cars, matches) {
   const stats = {};
   cars.forEach(c => { stats[c.id] = { id: c.id, name: c.name, gp: 0, w: 0, d: 0, l: 0, gf: 0, ga: 0, pts: 0 }; });
@@ -1324,7 +1330,7 @@ function computeStandings(cars, matches) {
     else if (m.homeGoals < m.awayGoals) { a.w++; a.pts += 3; h.l++; }
     else { h.d++; a.d++; h.pts++; a.pts++; }
   });
-  return Object.values(stats).sort((a, b) => b.pts - a.pts || (b.gf - b.ga) - (a.gf - a.ga) || b.gf - a.gf);
+  return Object.values(stats).sort(compareSeasonStandings);
 }
 
 function simulateGroupProbabilities(groupCars, matches, trials = 500) {
@@ -6431,17 +6437,16 @@ function AppInner() {
     }
 
     if (groupsDone === GROUPS) {
-      let bestPts = -1, bestId = null;
+      let bestStanding = null;
       for (let g = 0; g < GROUPS; g++) {
         const groupCars = league.cars.filter(c => c.group === g);
         const played = (league.groupResults[g] || []).filter(m => m.homeGoals !== null);
         const standings = computeStandings(groupCars, played);
-        if (standings.length > 0 && standings[0].pts > bestPts) {
-          bestPts = standings[0].pts;
-          bestId = standings[0].id;
+        if (standings.length > 0 && (!bestStanding || compareSeasonStandings(standings[0], bestStanding) < 0)) {
+          bestStanding = standings[0];
         }
       }
-      if (bestId) Z.add(bestId);
+      if (bestStanding) Z.add(bestStanding.id);
     }
 
     return { X, Y, Z, P, ELIM };
@@ -7089,7 +7094,7 @@ function AppInner() {
 
     const byRank = {};
     for (let r = 1; r <= 8; r++) byRank[r] = qualifiers.filter(q => q.groupRank === r)
-      .sort((a, b) => b.pts - a.pts || b.diff - a.diff || b.gf - a.gf);
+      .sort(compareSeasonStandings);
 
     const seeded = []; // index 0 = seed 1
     for (let r = 1; r <= 8; r++) byRank[r].forEach(q => seeded.push(q));
@@ -8304,7 +8309,7 @@ function AppInner() {
           });
         }
         const byRank = {};
-        for (let r = 1; r <= 8; r++) byRank[r] = qualifiers.filter(q => q.groupRank === r).sort((a, b) => b.pts - a.pts || b.diff - a.diff || b.gf - a.gf);
+        for (let r = 1; r <= 8; r++) byRank[r] = qualifiers.filter(q => q.groupRank === r).sort(compareSeasonStandings);
         const seeded = [];
         for (let r = 1; r <= 8; r++) byRank[r].forEach(q => seeded.push(q));
         seeded.forEach((q, i) => { q.seed = i + 1; });
@@ -17872,6 +17877,7 @@ function AppInner() {
     const topChamps = Object.values(champCount).sort((a, b) => b.count - a.count);
 
     const bestRegSeason = [];
+    const completedDefensiveSeasons = [];
     LEAGUES.forEach(l => {
       allSeasons.forEach(s => {
         const league = s.leagues[l];
@@ -17887,6 +17893,20 @@ function AppInner() {
             gf += f; ga += a;
             if (f > a) { w++; pts += 3; } else if (f === a) { d++; pts += 1; } else lo++;
           });
+          // Un minimum de buts n’a de sens que sur un calendrier individuel complet.
+          // Aucun seuil de points : une saison à zéro point reste admissible.
+          const groupCars = league.cars.filter(other => other.group === car.group);
+          const expectedOpponents = new Set(groupCars.filter(other => other.id !== car.id).map(other => other.id));
+          const playedOpponents = new Set(allM.map(m => m.homeId === car.id ? m.awayId : m.homeId));
+          const completeDefensiveSeason = expectedOpponents.size > 0
+            && allM.length === expectedOpponents.size
+            && playedOpponents.size === expectedOpponents.size
+            && [...expectedOpponents].every(id => playedOpponents.has(id))
+            && allM.every(m => Number.isFinite(m.homeGoals) && m.homeGoals >= 0 && Number.isFinite(m.awayGoals) && m.awayGoals >= 0);
+          if (completeDefensiveSeason) {
+            completedDefensiveSeasons.push({ name: car.name, carId: car.id, pts, w, d, l: lo, gf, ga,
+              diff: gf - ga, season: s.season, league: l });
+          }
           if (allM.length > 0 && pts > 0) {
             bestRegSeason.push({ name: car.name, carId: car.id, pts, w, d, l: lo, gf, ga, diff: gf - ga, season: s.season, league: l });
           }
@@ -17896,6 +17916,7 @@ function AppInner() {
     const topRegSeason = bestRegSeason.sort((a, b) => b.pts - a.pts).slice(0, 20);
     const topGoalsFor = [...bestRegSeason].sort((a, b) => b.gf - a.gf).slice(0, 20);
     const topGoalsAgainst = [...bestRegSeason].sort((a, b) => b.ga - a.ga).slice(0, 20);
+    const fewestGoalsAgainst = completedDefensiveSeasons.sort((a, b) => a.ga - b.ga || b.pts - a.pts || a.season - b.season || a.name.localeCompare(b.name, 'fr')).slice(0, 20);
     const topDiff = [...bestRegSeason].sort((a, b) => b.diff - a.diff).slice(0, 20);
     const worstDiff = [...bestRegSeason].sort((a, b) => a.diff - b.diff).slice(0, 20);
 
@@ -18087,6 +18108,15 @@ function AppInner() {
             <td style={{ padding:'8px 6px',fontFamily:"'Bebas Neue',sans-serif",fontSize:18,letterSpacing:1 }}>{e.name}</td>
             <td style={{ padding:'8px 6px',fontSize:12,color:'var(--text-dim)' }}>S{e.season} · {e.league.replace('Voitures ','V')}</td>
             <td style={{ padding:'8px 12px',textAlign:'right',fontFamily:"'Bebas Neue',sans-serif",fontSize:24,color:'#e74c3c' }}>{e.ga}</td>
+          </tr>
+        )} />
+        <ExpandableSection id="fewest-ga" title="🛡️ Moins de Buts Accordés (saison)" accent="var(--green)" rows={fewestGoalsAgainst} renderRow={(e, i) => (
+          <tr key={`${e.carId}-${e.season}-${e.league}-fewest-ga`} className={rowShimmerClass(i)} style={{ cursor:'pointer' }} onClick={() => openProfile(e.name, e.carId)}>
+            <td style={{ width:36,textAlign:'center',fontFamily:"'Bebas Neue',sans-serif",fontSize:20,color:rankColor(i),padding:'8px 6px' }}>{rankDisplay(i)}</td>
+            <td style={{ padding:'4px 6px',width:100 }}><div style={{ width:90,height:60,borderRadius:4,border:'1px solid var(--border)',background:'var(--dark3)',overflow:'hidden',display:'flex',alignItems:'center',justifyContent:'center' }}>{(() => { const p = (e.carId && getCarPhoto(e.carId)) || getCarPhotoByName(e.name); return p ? <img src={p} style={{ width:'100%',height:'100%',objectFit:'contain' }} /> : <span style={{ fontSize:24 }}>🚗</span>; })()}</div></td>
+            <td style={{ padding:'8px 6px',fontFamily:"'Bebas Neue',sans-serif",fontSize:18,letterSpacing:1 }}>{e.name}</td>
+            <td style={{ padding:'8px 6px',fontSize:12,color:'var(--text-dim)' }}>S{e.season} · {e.league.replace('Voitures ','V')}</td>
+            <td style={{ padding:'8px 12px',textAlign:'right',fontFamily:"'Bebas Neue',sans-serif",fontSize:24,color:'var(--green)',...glowStat }}>{e.ga}</td>
           </tr>
         )} />
         <ExpandableSection id="diff" title="📈 Meilleur Différentiel (saison)" accent="var(--gold)" rows={topDiff} renderRow={(e, i) => (
@@ -18937,13 +18967,11 @@ function AppInner() {
 
                     let zCar = null;
                     if (s.leagues[l]) {
-                      let bestPts = -1;
                       for (let g = 0; g < GROUPS; g++) {
                         const groupCars = s.leagues[l].cars.filter(c => c.group === g);
                         const played = (s.leagues[l].groupResults[g] || []).filter(m => m.homeGoals !== null);
                         const standings = computeStandings(groupCars, played);
-                        if (standings.length > 0 && standings[0].pts > bestPts) {
-                          bestPts = standings[0].pts;
+                        if (standings.length > 0 && (!zCar || compareSeasonStandings(standings[0], zCar) < 0)) {
                           zCar = standings[0];
                         }
                       }
