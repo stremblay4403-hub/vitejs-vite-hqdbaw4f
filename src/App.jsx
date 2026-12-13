@@ -53,6 +53,7 @@ const LIGUE_SUBTAB_COLORS = {
   comeback: '#117a65',
   import: '#784212',
   oubl: '#424949',
+  oubltotal: '#5c4773',
 };
 const LIGUE_SUBTAB_LABELS = {
   champions: '🏆 Tournoi des Champions',
@@ -71,8 +72,61 @@ const LIGUE_SUBTAB_LABELS = {
   comeback: 'Comeback',
   import: 'Importation',
   oubl: 'Oubliettes',
+  oubltotal: 'Oubli total',
 };
-const AUXILIARY_LEAGUES = ["Successeurs", "Actuelles 1", "Actuelles 2", "Actuelles 3", "Actuelles 4", "Actuelles 5", "Actuelles 6", "Actuelles 7", "Actuelles 8", "Actuelles 9", "Actuelles 10", "Actuelles 11", "Actuelles 12", "Successeurs aux Successeurs", "Remplaçants des Successeurs", "Avant-dernière chance", "Dernière chance", "Persévérance", "Détermination", "Acharnement", "Obstination", "Insistance", "Comeback", "Importation", "Oubliettes"];
+const AUXILIARY_LEAGUES = ["Successeurs", "Actuelles 1", "Actuelles 2", "Actuelles 3", "Actuelles 4", "Actuelles 5", "Actuelles 6", "Actuelles 7", "Actuelles 8", "Actuelles 9", "Actuelles 10", "Actuelles 11", "Actuelles 12", "Successeurs aux Successeurs", "Remplaçants des Successeurs", "Avant-dernière chance", "Dernière chance", "Persévérance", "Détermination", "Acharnement", "Obstination", "Insistance", "Comeback", "Importation", "Oubliettes", "Oubli total"];
+const OUBLI_TOTAL_START_SEASON = 44;
+function auxiliaryLeaguesForSeason(seasonNum) {
+  return AUXILIARY_LEAGUES.filter(name => name !== 'Oubli total' || Number(seasonNum) >= OUBLI_TOTAL_START_SEASON);
+}
+function lowerLeagueRules(seasonNum, leagueName) {
+  const modern = Number(seasonNum) >= OUBLI_TOTAL_START_SEASON;
+  if (leagueName === 'Importation') return { numPromo:16, numRel:modern ? 16 : 4 };
+  if (leagueName === 'Oubliettes') return { numPromo:modern ? 16 : 4, numRel:modern ? 16 : 0 };
+  if (leagueName === 'Oubli total') return { numPromo:16, numRel:0 };
+  return null;
+}
+// Une voiture ne peut jamais monter et descendre dans la même transition.
+function splitLowerStandings(order, numPromo, numRel) {
+  const promoEnd = Math.min(numPromo, order.length);
+  const relStart = Math.max(promoEnd, order.length - numRel);
+  return { promoted:order.slice(0, promoEnd), staying:order.slice(promoEnd, relStart), relegated:order.slice(relStart) };
+}
+// Effectifs uniquement : les identifiants, photos et marques restent les mêmes.
+function buildLowerLeagueTransition(previousSeason, nextNum, importOrder, oublOrder) {
+  const modern = Number(previousSeason.season) >= OUBLI_TOTAL_START_SEASON;
+  const rulesIM = lowerLeagueRules(previousSeason.season, 'Importation');
+  const rulesOU = lowerLeagueRules(previousSeason.season, 'Oubliettes');
+  const im = splitLowerStandings(importOrder, rulesIM.numPromo, rulesIM.numRel);
+  const ou = splitLowerStandings(oublOrder, rulesOU.numPromo, rulesOU.numRel);
+  const total = previousSeason.leagues['Oubli total'];
+  const totalOrder = modern ? computeStandings(total?.cars || [], total?.matches || []) : [];
+  const ot = splitLowerStandings(totalOrder, 16, 0);
+  const asCars = rows => rows.map(({id, name}) => ({id, name}));
+  const nextOubl = [...ou.staying, ...im.relegated, ...(modern ? ot.promoted : []), ...(previousSeason.leagues['Oubliettes']?.queue || [])];
+  const result = {
+    importRetained:asCars(im.staying), oublPromoted:asCars(ou.promoted),
+    oubliettes:{ cars:asCars(nextOubl), matches:[], completed:false, queue:[] },
+  };
+  if (nextNum >= OUBLI_TOTAL_START_SEASON) result.oubliTotal = {
+    cars:asCars([...(modern ? ot.staying : total?.cars || []), ...(modern ? ou.relegated : []), ...(total?.queue || [])]),
+    matches:[], completed:false, queue:[],
+  };
+  return result;
+}
+function isLowerLeagueComplete(league) {
+  if (!league) return false;
+  const ids = new Set((league.cars || []).map(car => car.id));
+  if (ids.size < 2) return true;
+  const pairs = new Set();
+  for (const match of league.matches || []) {
+    if (match.homeId === match.awayId || !ids.has(match.homeId) || !ids.has(match.awayId)) continue;
+    if (!Number.isFinite(match.homeGoals) || match.homeGoals < 0 || !Number.isFinite(match.awayGoals) || match.awayGoals < 0) continue;
+    pairs.add(JSON.stringify([match.homeId, match.awayId].sort()));
+  }
+  return pairs.size === ids.size * (ids.size - 1) / 2;
+}
+
 const GROUPS = 8;
 const CARS_PER_GROUP = 18;
 
@@ -1276,7 +1330,7 @@ function findPlayedMatch(playedList, m) {
 function initSeason(seasonNum) {
   const leagues = {};
   LEAGUES.forEach(l => { leagues[l] = initLeague(l, null); });
-  AUXILIARY_LEAGUES.forEach(l => { leagues[l] = initAuxLeague(l, null); });
+  auxiliaryLeaguesForSeason(seasonNum).forEach(l => { leagues[l] = initAuxLeague(l, l === 'Oubli total' ? [] : null); });
   return { season: seasonNum, leagues, champions: {}, relegated: {}, tournoiChampions: null };
 }
 
@@ -4859,7 +4913,7 @@ class RootErrorBoundary extends React.Component {
 
 const CATALOG_QUEUE_LEAGUES = [
   ...Array.from({ length: 12 }, (_, i) => 'Actuelles ' + (i + 1)),
-  'Comeback', 'Importation',
+  'Comeback', 'Importation', 'Oubliettes', 'Oubli total',
 ];
 
 const CATALOG_AUDIT_FILTERS = [
@@ -5119,7 +5173,7 @@ function CatalogQueueForm({ season, ready, isLatest, onAdd, entries, onProfile, 
               <label style={{ flex:'1 1 225px', minWidth:0 }}>Ligue
                 <select required value={league} onChange={e => setLeague(e.target.value)} style={fieldStyle}>
                   <option value="">Choisir la ligue</option>
-                  {CATALOG_QUEUE_LEAGUES.map(label => {
+                  {CATALOG_QUEUE_LEAGUES.filter(label => label !== 'Oubli total' || season?.season >= OUBLI_TOTAL_START_SEASON).map(label => {
                     const entry = season?.leagues?.[label];
                     return <option key={label} value={label} disabled={!entry}>
                       {label} — {entry?.cars?.length || 0} actives · {entry?.queue?.length || 0} en attente
@@ -5688,6 +5742,8 @@ function AppInner() {
   const [importOpenDay, setImportOpenDay] = useState(null);
   const [oublSubTab, setOublSubTab] = useState('classement');
   const [oublOpenDay, setOublOpenDay] = useState(null);
+  const [oublTotalSubTab, setOublTotalSubTab] = useState('classement');
+  const [oublTotalOpenDay, setOublTotalOpenDay] = useState(null);
   const [actSubTab, setActSubTab] = useState('classement');
   const [actOpenDay, setActOpenDay] = useState(null);
   const [actuellesLeague, setActuellesLeague] = useState('Actuelles 1');
@@ -6291,8 +6347,8 @@ function AppInner() {
             });
           }
         });
-        AUXILIARY_LEAGUES.forEach(l => {
-          if (!s.leagues[l]) s.leagues[l] = initAuxLeague(l, null);
+        auxiliaryLeaguesForSeason(s.season).forEach(l => {
+          if (!s.leagues[l]) s.leagues[l] = initAuxLeague(l, l === 'Oubli total' ? [] : null);
         });
       });
       if (isFromFirebase) firebaseReadyRef.current = true;
@@ -6494,6 +6550,7 @@ function AppInner() {
     'Comeback': 'Insistance',
     'Importation': 'Comeback',
     'Oubliettes': 'Importation',
+    'Oubli total': 'Oubliettes',
   };
   // Les 12 ligues Actuelles promeuvent leur top 4 vers les Successeurs
   for (let i = 1; i <= 12; i++) PROMO_DEST[`Actuelles ${i}`] = 'Successeurs';
@@ -6510,6 +6567,7 @@ function AppInner() {
     'Insistance': 'Comeback',
     'Comeback': 'Importation',
     'Importation': 'Oubliettes',
+    'Oubliettes': 'Oubli total',
   };
 
   function pushPromoNotif(carName, leagueName, isPromo) {
@@ -6543,16 +6601,18 @@ function AppInner() {
     'Obstination':                   { numPromo: 16, numRel: 8  },
     'Insistance':                    { numPromo: 8,  numRel: 16 },
     'Comeback':                      { numPromo: 16, numRel: 16 },
-    'Importation':                   { numPromo: 16, numRel: 4  },
-    'Oubliettes':                    { numPromo: 4,  numRel: 0  },
+    'Importation':                   lowerLeagueRules(currentSeason?.season, 'Importation'),
+    'Oubliettes':                    lowerLeagueRules(currentSeason?.season, 'Oubliettes'),
+    ...(currentSeason?.season >= OUBLI_TOTAL_START_SEASON ? { 'Oubli total':lowerLeagueRules(currentSeason.season, 'Oubli total') } : {}),
   };
   for (let _i = 1; _i <= 12; _i++) AUX_NOTIF_CONFIG[`Actuelles ${_i}`] = { numPromo: 4, numRel: 0 };
 
   function computeAuxStatus(leagueName) {
-    const { numPromo, numRel } = AUX_NOTIF_CONFIG[leagueName] || {};
+    const { numPromo, numRel:requestedRel } = AUX_NOTIF_CONFIG[leagueName] || {};
     const league = currentSeason?.leagues[leagueName];
     const promoSet = new Set(), relSet = new Set();
     if (!league?.cars?.length) return { promo: promoSet, rel: relSet };
+    const numRel = Math.min(requestedRel || 0, Math.max(0, league.cars.length - (numPromo || 0)));
     const played = league.matches || [];
     const allMatches = genRoundRobin(league.cars).map(m => {
       const p = findPlayedMatch(played, m);
@@ -7008,7 +7068,7 @@ function AppInner() {
       const prevCars = prev.leagues[l]?.cars.map(c => ({ id: c.id, name: c.name })) || [];
       ns.leagues[l] = initLeague(l, prevCars);
     });
-    AUXILIARY_LEAGUES.forEach(l => {
+    auxiliaryLeaguesForSeason(newNum).forEach(l => {
       const prevCars = prev.leagues[l]?.cars || [];
       ns.leagues[l] = initAuxLeague(l, prevCars);
     });
@@ -7560,8 +7620,12 @@ function AppInner() {
 
     const oublLeague2 = s.leagues['Oubliettes'];
     const oublMatches2 = oublLeague2?.matches || [];
-    if (oublMatches2.length === 0) return false;
-    if (!oublMatches2.every(m => m.homeGoals !== null)) return false;
+    if (s.season >= OUBLI_TOTAL_START_SEASON) {
+      if (!['Importation', 'Oubliettes', 'Oubli total'].every(name => isLowerLeagueComplete(s.leagues[name]))) return false;
+    } else {
+      if (oublMatches2.length === 0) return false;
+      if (!oublMatches2.every(m => m.homeGoals !== null)) return false;
+    }
 
     const actuellesDone = Array.from({ length: 12 }, (_, i) => {
       const league = s.leagues[`Actuelles ${i + 1}`];
@@ -8003,16 +8067,14 @@ function AppInner() {
       (prev.leagues['Comeback']?.queue || []).forEach(c => newComebackCars.push({ id: c.id, name: c.name }));
       ns.leagues['Comeback'] = { cars: newComebackCars, matches: [], completed: false, queue: [] };
 
-      // Importation : 16 premiers promus, 4 derniers relégués — toujours, quel que soit le total de voitures
-      const imRelStart = Math.max(16, importStandings.length - 4);
-      let newImportCars = importStandings.slice(16, imRelStart).map(c => ({ id: c.id, name: c.name }));
-      comebackStandings.slice(cbRelStart, comebackStandings.length).forEach(c => newImportCars.push({ id: c.id, name: c.name }));
-      oublStandings.slice(0, 4).forEach(c => newImportCars.push({ id: c.id, name: c.name }));
-      (prev.leagues['Importation']?.queue || []).forEach(c => newImportCars.push({ id: c.id, name: c.name }));
-      ns.leagues['Importation'] = { cars: newImportCars, matches: [], completed: false, queue: [] };
-
-      const newOublCars = importStandings.slice(imRelStart, importStandings.length).map(c => ({ id: c.id, name: c.name }));
-      ns.leagues['Oubliettes'] = { cars: newOublCars, matches: [], completed: false };
+      const lower = buildLowerLeagueTransition(prev, newNum, importStandings, oublStandings);
+      let newImportCars = lower.importRetained;
+      comebackStandings.slice(cbRelStart, comebackStandings.length).forEach(c => newImportCars.push({ id:c.id, name:c.name }));
+      lower.oublPromoted.forEach(c => newImportCars.push(c));
+      (prev.leagues['Importation']?.queue || []).forEach(c => newImportCars.push({ id:c.id, name:c.name }));
+      ns.leagues['Importation'] = { cars:newImportCars, matches:[], completed:false, queue:[] };
+      ns.leagues['Oubliettes'] = lower.oubliettes;
+      if (lower.oubliTotal) ns.leagues['Oubli total'] = lower.oubliTotal;
       const bonusSnapshot = {};
       LEAGUES.forEach(l => {
         const totalMap = {};
@@ -8424,11 +8486,11 @@ function AppInner() {
     });
   }
 
-  function simOubl() {
+  function simOubl(leagueName = 'Oubliettes') {
     setDb(d => {
       const next = { ...d, seasons: d.seasons.map((s, i) => i === d.currentSeasonIdx ? JSON.parse(JSON.stringify(s)) : s) };
       const s = next.seasons[next.currentSeasonIdx];
-      const league = s.leagues['Oubliettes'];
+      const league = s.leagues[leagueName];
       if (!league) return d;
       if (!league.matches || league.matches.length === 0) league.matches = genRoundRobin(league.cars);
       league.matches = league.matches.map(m => {
@@ -12585,6 +12647,8 @@ function AppInner() {
     const [queuePhotoFile, setQueuePhotoFile] = React.useState(null);
     const [queuePhotoPreview, setQueuePhotoPreview] = React.useState('');
     const [savingQueue, setSavingQueue] = React.useState(false);
+    const [queueError, setQueueError] = React.useState('');
+    const queuePendingRef = React.useRef(false);
 
     const [queueOpen, setQueueOpen] = React.useState(false);
     const queueBtnRef = React.useRef(null);
@@ -12693,34 +12757,40 @@ function AppInner() {
 
     // Ajoute une voiture à la file d'attente — elle rejoindra la ligue à la création de la saison suivante
     async function handleAddQueue() {
-      const name = queueName.trim();
-      if (!name) return;
-      const existingQueue = league.queue || [];
-      if (existingQueue.some(c => c.name.toLowerCase() === name.toLowerCase())) {
-        alert(`"${name}" est déjà dans la file d'attente !`);
-        return;
+      const name = queueName.trim(), brand = queueBrand.trim();
+      if (!name || savingQueue || queuePendingRef.current) return;
+      const seasonNum = currentSeason.season;
+      const getTarget = state => {
+        const season = state?.seasons?.[state.currentSeasonIdx];
+        if (season?.season !== seasonNum || state.currentSeasonIdx !== state.seasons.length - 1) return null;
+        return season.leagues?.[leagueName];
+      };
+      const sameName = car => car.name.toLowerCase() === name.toLowerCase();
+      function checkTarget() {
+        if (isPublicModeRef.current || !loaded || !firebaseReadyRef.current || !readyToSave() || syncStatus === 'conflict') throw new Error('Attends la synchronisation Firebase.');
+        const target = getTarget(dbRef.current);
+        if (!target) throw new Error('La saison a changé. Vérifie ta sélection.');
+        if ((target.queue || []).some(sameName)) throw new Error('Cette voiture est déjà dans la file d’attente.');
       }
-      setSavingQueue(true);
-      const id = genId();
-      let photoUrl = null;
-      if (queuePhotoFile) {
-        try { photoUrl = await uploadToCloudinary(queuePhotoFile); }
-        catch (e) { console.warn('Upload photo échoué:', e); }
-      }
-      setDb(prev => {
-        const next = { ...prev, seasons: prev.seasons.map((s, i) => i === prev.currentSeasonIdx ? JSON.parse(JSON.stringify(s)) : s) };
-        const league = next.seasons[next.currentSeasonIdx].leagues[leagueName];
-        if (!league) return prev;
-        const q = league.queue || [];
-        if (q.some(c => c.name.toLowerCase() === name.toLowerCase())) return prev;
-        league.queue = [...q, { id, name }];
-        return next;
-      });
-      if (photoUrl) setCarPhoto(id, photoUrl);
-      if (queueBrand.trim()) setCarBrand(id, queueBrand.trim());
-      setQueueName(''); setQueueBrand(''); setQueuePhotoFile(null); setQueuePhotoPreview('');
-      setSavingQueue(false);
-      setAddingQueue(false);
+      queuePendingRef.current = true; setSavingQueue(true); setQueueError('');
+      try {
+        checkTarget();
+        const photoUrl = queuePhotoFile ? await uploadToCloudinary(queuePhotoFile) : null;
+        if (queuePhotoFile && !photoUrl) throw new Error('La photo n’a pas été envoyée. Réessaie.');
+        checkTarget();
+        const id = genId(), timestamp = Date.now();
+        ReactDOM.flushSync(() => setDb(prev => {
+          const target = getTarget(prev);
+          if (!target || isPublicModeRef.current || (target.queue || []).some(sameName)) return prev;
+          const index = prev.currentSeasonIdx, season = prev.seasons[index], seasons = prev.seasons.slice();
+          seasons[index] = { ...season, leagues:{ ...season.leagues, [leagueName]:{ ...target, queue:[...(target.queue || []), {id, name}] } } };
+          return { ...prev, seasons, ...(brand ? { brands:{ ...prev.brands, [id]:brand } } : {}),
+            ...(photoUrl ? { photos:{ ...prev.photos, [id]:photoUrl }, photoTimes:{ ...prev.photoTimes, [id]:timestamp } } : {}) };
+        }));
+        if (!getTarget(dbRef.current)?.queue?.some(car => car.id === id)) throw new Error('L’ajout n’a pas été enregistré. Vérifie la file avant de réessayer.');
+        setQueueName(''); setQueueBrand(''); setQueuePhotoFile(null); setQueuePhotoPreview(''); setAddingQueue(false);
+      } catch (error) { setQueueError(error.message || 'Ajout impossible. Réessaie.'); }
+      finally { queuePendingRef.current = false; setSavingQueue(false); }
     }
 
     function removeFromQueue(id) {
@@ -12769,6 +12839,7 @@ function AppInner() {
                   </div>
                 );
               })}
+              {queueError && <p role="alert" style={{ color:'#ff9d91', fontSize:13 }}>{queueError}</p>}
               {!isPublicMode && hasStarted && (
                 addingQueue ? (
                   <div style={{ display:'flex', flexDirection:'column', gap:6, marginTop:8 }}>
@@ -15174,8 +15245,8 @@ function AppInner() {
             <div className="card">
               <div>
                     {filteredStandings.map(s => {
-                      const numPromoIM = 16, numRelIM = 4;
-                      const relBoundaryIM = cars.length - numRelIM; // dernier rang "safe"
+                      const {numPromo:numPromoIM, numRel:numRelIM} = lowerLeagueRules(currentSeason.season, leagueName);
+                      const relBoundaryIM = Math.max(numPromoIM, cars.length - numRelIM); // dernier rang "safe"
                       const rank = standings.findIndex(c => c.id === s.id) + 1;
                       const inZonePromo = rank <= numPromoIM;
                       const inZoneRel = rank > relBoundaryIM;
@@ -15219,8 +15290,8 @@ function AppInner() {
                     })})              </div>
               <div style={{ padding:'8px 12px',fontSize:11,display:'flex',gap:12,flexWrap:'wrap',color:'var(--text-dim)' }}>
                 <span><span style={{ color:'var(--green)',marginRight:3 }}>■</span>Top 16 → Comeback</span>
-                <span><span style={{ color:'var(--text-dim)',marginRight:3 }}>■</span>17-{cars.length - 4} → Restent</span>
-                <span><span style={{ color:'#e74c3c',marginRight:3 }}>■</span>{cars.length - 3}-{cars.length} → Oubliettes</span>
+                <span><span style={{ color:'var(--text-dim)',marginRight:3 }}>■</span>17-{Math.max(16, cars.length - lowerLeagueRules(currentSeason.season, 'Importation').numRel)} → Restent</span>
+                <span><span style={{ color:'#e74c3c',marginRight:3 }}>■</span>{lowerLeagueRules(currentSeason.season, 'Importation').numRel} derniers → Oubliettes</span>
               </div>
             </div>
           </div>
@@ -15307,11 +15378,10 @@ function AppInner() {
   importViewImplRef.current = ImportView;
 
 
-  function OublView({ subTab, setSubTab }) {
-    const [openDay, setOpenDay] = [oublOpenDay, setOublOpenDay];
-    const leagueName = 'Oubliettes';
-    const league = currentSeason.leagues[leagueName];
-    if (!league) return <>{renderAuxLeagueHeading(leagueName)}<div className="card" style={{ padding:24,textAlign:'center',color:'var(--text-dim)' }}>Ligue non initialisée pour cette saison.</div></>;
+  function OublView({ subTab, setSubTab, leagueName = 'Oubliettes' }) {
+    const [openDay, setOpenDay] = leagueName === 'Oubli total' ? [oublTotalOpenDay, setOublTotalOpenDay] : [oublOpenDay, setOublOpenDay];
+    const league = currentSeason.leagues[leagueName] || { cars:[], matches:[] };
+    const {numPromo, numRel} = lowerLeagueRules(currentSeason.season, leagueName);
     const cars = league?.cars || [];
     const playedMatches = league?.matches || [];
     const [search, setSearch] = useState('');
@@ -15379,7 +15449,7 @@ function AppInner() {
         <div className="tabs" style={{ background:'var(--dark3)',borderBottom:'1px solid var(--border)' }}>
           <button className={`tab ${subTab === 'classement' ? 'active' : ''}`} onClick={() => setSubTab('classement')}>📊 Classement</button>
           <button className={`tab ${subTab === 'matchs' ? 'active' : ''}`} onClick={() => setSubTab('matchs')}>⚽ Matchs ({playedCount}/{totalCount})</button>
-          <button className="btn btn-gold btn-sm" style={{ margin:'6px 12px', display: isPublicMode ? 'none' : undefined }} onClick={() => { if(!isPublicMode) simOubl(); }}>⚡ Simuler tous les matchs</button><button className="btn btn-sm btn-sim" style={{ margin:'6px 0', display: isPublicMode ? 'none' : undefined }} onClick={() => { if(isPublicMode) return; const nextDay = days.find(d => allMatches.filter(m => m.day === d).some(m => m.homeGoals === null)); if (nextDay !== undefined) { const tabsEl = document.querySelector(".tabs"); const sl = tabsEl ? tabsEl.scrollLeft : 0; savedTabsScrollLeft.current = sl; simDay(nextDay); requestAnimationFrame(() => { if (tabsEl) tabsEl.scrollLeft = sl; }); } }}>📅 Journée suivante</button>
+          <button className="btn btn-gold btn-sm" style={{ margin:'6px 12px', display: isPublicMode ? 'none' : undefined }} onClick={() => { if(!isPublicMode) simOubl(leagueName); }}>⚡ Simuler tous les matchs</button><button className="btn btn-sm btn-sim" style={{ margin:'6px 0', display: isPublicMode ? 'none' : undefined }} onClick={() => { if(isPublicMode) return; const nextDay = days.find(d => allMatches.filter(m => m.day === d).some(m => m.homeGoals === null)); if (nextDay !== undefined) { const tabsEl = document.querySelector(".tabs"); const sl = tabsEl ? tabsEl.scrollLeft : 0; savedTabsScrollLeft.current = sl; simDay(nextDay); requestAnimationFrame(() => { if (tabsEl) tabsEl.scrollLeft = sl; }); } }}>📅 Journée suivante</button>
         </div>
 
         {subTab === 'classement' && (
@@ -15388,8 +15458,10 @@ function AppInner() {
               <div style={{ padding:'8px 12px',display:'flex',gap:12,alignItems:'center',flexWrap:'wrap' }}>
                 <input placeholder="🔍 Rechercher..." value={search} onChange={e => setSearch(e.target.value)} style={{ width:220 }} />
                 <span style={{ fontSize:12,color:'var(--text-dim)' }}>{cars.length} voitures · {playedCount}/{totalCount} matchs</span>
+                <StableAddCarButton leagueName={leagueName} />
               </div>
             </div>
+            {cars.length === 0 && <div className="card" style={{ padding:24, marginBottom:12, color:'var(--text-dim)' }}>Aucune voiture pour le moment. {isPublicMode ? 'L’effectif sera ajouté par l’administrateur.' : 'Utilise « Ajouter une voiture » pour composer l’effectif avant le premier match.'}</div>}
             <div className="card">
               <div>
                     {filteredStandings.map(s => {
@@ -15397,16 +15469,25 @@ function AppInner() {
                       const photo = getCarPhoto(s.id);
                       const diff = s.gf - s.ga;
                       const td = { padding: '0 6px', borderBottom: '1px solid #1a1a1a', height: 72 };
-                      const promoted = rank <= 4;
-                      const borderColor = promoted ? 'var(--green)' : 'transparent';
+                      const relBoundary = Math.max(numPromo, cars.length - numRel);
+                      const inZonePromo = rank <= numPromo;
+                      const inZoneRel = numRel > 0 && rank > relBoundary;
+                      const finished = totalCount > 0 && playedCount === totalCount;
+                      const promoted = inZonePromo && finished;
+                      const relegated = inZoneRel && finished;
+                      const borderColor = inZonePromo ? 'var(--green)' : inZoneRel ? '#e74c3c' : 'transparent';
                       const badge = promoted ? { label:'▲ PROMU', bg:'rgba(39,174,96,0.25)', color:'var(--green)' }
+                                  : relegated ? { label:'⬇ RELÉGUÉ', bg:'rgba(192,57,43,0.25)', color:'#e74c3c' }
+                                  : inZonePromo ? { label:'▲', bg:'rgba(39,174,96,0.12)', color:'var(--green)' }
+                                  : inZoneRel ? { label:'⬇', bg:'rgba(192,57,43,0.12)', color:'#e74c3c' }
                                   : (() => { const mv = getCarMovement(s.id, leagueName); if (mv === 'promoted') return { label:'↗ Arrivée (promu)', bg:'rgba(41,128,185,0.18)', color:'#5dade2' }; return null; })();
                       return (
                         <React.Fragment key={s.id}>
-                        {rank === 5 && <div className="zone-separator" />}
+                        {rank === numPromo + 1 && <div className="zone-separator" />}
+                        {numRel > 0 && rank === relBoundary + 1 && relBoundary !== numPromo && <div className="zone-separator" />}
                         <LeaderboardRow
                           rank={rank} rankDiff={null}
-                          carId={s.id} leagueName={'Successeurs'}
+                          carId={s.id} leagueName={leagueName}
                           flagCode={getBrandCountry(getCarBrand(s.id))}
                           name={s.name} photo={photo} badge={badge}
                           pts={s.pts} w={s.w} d={s.d} l={s.l}
@@ -15418,7 +15499,9 @@ function AppInner() {
                       );
                     })})              </div>
               <div style={{ padding:'8px 12px',fontSize:11,color:'var(--text-dim)' }}>
-                <span><span style={{ color:'var(--green)',marginRight:3 }}>■</span>Toutes → Importation (4 promus, 4 entrants)</span>
+                <span><span style={{ color:'var(--green)',marginRight:3 }}>■</span>Top {numPromo} → {PROMO_DEST[leagueName]}</span>
+                {numRel > 0 && <span style={{ marginLeft:12 }}><span style={{ color:'#e74c3c',marginRight:3 }}>■</span>{numRel} derniers → Oubli total</span>}
+                <span style={{ display:'block',marginTop:4 }}>Les autres voitures restent dans cette ligue. Si l’effectif est insuffisant, les zones ne se chevauchent pas.</span>
               </div>
             </div>
           </div>
@@ -15918,6 +16001,7 @@ function AppInner() {
       'Comeback': '#117a65',
       'Importation': '#784212',
       'Oubliettes': '#424949',
+      'Oubli total': '#5c4773',
     };
     AUXILIARY_LEAGUES.filter(l => l.startsWith('Actuelles')).forEach(l => { leagueColors[l] = '#e67e22'; });
 
@@ -16102,14 +16186,14 @@ function AppInner() {
             <label className="catalog-mobile-filter">
               <span>Ligue</span>
               <select aria-label="Filtrer les voitures par ligue" value={leagueFilter} onChange={e => setLeagueFilter(e.target.value)}>
-                {['Toutes', ...LEAGUES, ...AUXILIARY_LEAGUES].map(l => (
+                {['Toutes', ...LEAGUES, ...auxiliaryLeaguesForSeason(currentSeason.season)].map(l => (
                   <option key={l} value={l}>{l === 'Toutes' ? 'Toutes les ligues' : l}</option>
                 ))}
               </select>
             </label>
 
             <div className="catalog-league-filters" aria-label="Filtres par ligue">
-              {['Toutes', ...LEAGUES, ...AUXILIARY_LEAGUES].map(l => (
+              {['Toutes', ...LEAGUES, ...auxiliaryLeaguesForSeason(currentSeason.season)].map(l => (
                 <button key={l} onClick={() => setLeagueFilter(l)}
                   className={`btn btn-xs ${leagueFilter === l ? 'btn-gold' : 'btn-dark'}`}
                   style={{ borderLeft:l !== 'Toutes' ? `3px solid ${leagueColors[l] || '#9b59b6'}` :undefined }}>
@@ -19655,6 +19739,7 @@ function AppInner() {
             comeback: 'Comeback',
             import: 'Importation',
             oubl: 'Oubliettes',
+            oubltotal: 'Oubli total',
           };
           const getProgress = (key) => {
             if (!currentSeason || !currentSeason.leagues) return { total: 0, played: 0 };
@@ -19726,6 +19811,7 @@ function AppInner() {
                   { key:'comeback', label:'Comeback' },
                   { key:'import', label:'Importation' },
                   { key:'oubl', label:'Oubliettes' },
+                  ...(currentSeason.season >= OUBLI_TOTAL_START_SEASON ? [{ key:'oubltotal', label:'Oubli total' }] : []),
                 ]},
               ].map(group => (
                 <section className="league-menu-section" key={group.title}>
@@ -19985,6 +20071,7 @@ function AppInner() {
           {mainTab === 'ligues' && !liguesMenuOpen && ligueSubTab === 'comeback' && <StableComebackView subTab={comebackSubTab} setSubTab={setComebackSubTab} />}
           {mainTab === 'ligues' && !liguesMenuOpen && ligueSubTab === 'import' && <StableImportView subTab={importSubTab} setSubTab={setImportSubTab} />}
           {mainTab === 'ligues' && !liguesMenuOpen && ligueSubTab === 'oubl' && <StableOublView subTab={oublSubTab} setSubTab={setOublSubTab} />}
+          {mainTab === 'ligues' && !liguesMenuOpen && ligueSubTab === 'oubltotal' && currentSeason.season >= OUBLI_TOTAL_START_SEASON && <StableOublView key="oubli-total" leagueName="Oubli total" subTab={oublTotalSubTab} setSubTab={setOublTotalSubTab} />}
           {mainTab === 'ligues' && !liguesMenuOpen && ligueSubTab === 'actuelles' && !actuellesMenuOpen && !isPublicMode && (
             <div style={{ display:'flex',justifyContent:'flex-end',padding:'6px 12px',background:'var(--dark2)',borderBottom:'1px solid var(--border)' }}>
               {!confirmSimActuelles
