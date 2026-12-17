@@ -289,8 +289,9 @@ function shuffle(arr) {
   return a;
 }
 
+const SIM_GOAL_WEIGHTS = [20, 22, 20, 14, 10, 6, 4, 2, 1, 1]; // 0 à 9 buts
 function simScore() {
-  const w = [20, 22, 20, 14, 10, 6, 4, 2, 1, 1]; // 0 à 9 buts
+  const w = SIM_GOAL_WEIGHTS;
   function randGoals() {
     const r = Math.random() * 100;
     let cum = 0;
@@ -1387,6 +1388,198 @@ function computeStandings(cars, matches) {
   return Object.values(stats).sort(compareSeasonStandings);
 }
 
+// Calcul de confirmation commun aux notifications et aux estimations affichées.
+function computeAuxMovementStatus(league, config = {}, prepared = null) {
+  const { numPromo, numRel:requestedRel } = config;
+  const promoSet = new Set(), relSet = new Set();
+  if (!league?.cars?.length) return { promo:promoSet, rel:relSet };
+  const numRel = Math.min(requestedRel || 0, Math.max(0, league.cars.length - (numPromo || 0)));
+  const played = league.matches || [];
+  const allMatches = prepared?.allMatches ?? genRoundRobin(league.cars).map(match => {
+    const result = findPlayedMatch(played, match);
+    return result ? { ...match, homeGoals:result.homeGoals, awayGoals:result.awayGoals } : match;
+  });
+  const allDone = allMatches.length > 0 && allMatches.every(match => match.homeGoals !== null);
+  const standings = prepared?.standings ?? computeStandings(league.cars, allMatches);
+  const totalPer = league.cars.length - 1;
+  const firstOut = standings[numPromo];
+  const lastSafe = numRel > 0 ? standings[standings.length - numRel - 1] : null;
+  standings.forEach((row, index) => {
+    const remaining = totalPer - (row.gp || 0);
+    if (numPromo > 0 && index < numPromo) {
+      const challengerRemaining = firstOut ? totalPer - (firstOut.gp || 0) : 0;
+      if (allDone || !firstOut || (challengerRemaining === 0 ? row.pts >= firstOut.pts : row.pts > firstOut.pts + challengerRemaining * 3)) promoSet.add(row.id);
+    }
+    if (numRel > 0 && index >= standings.length - numRel) {
+      if (allDone || !lastSafe || (remaining === 0 ? row.pts <= lastSafe.pts : row.pts + remaining * 3 < lastSafe.pts)) relSet.add(row.id);
+    }
+  });
+  return { promo:promoSet, rel:relSet };
+}
+
+function buildAuxForecastSnapshot(leagueName, seasonNum, league, numPromo, requestedRel) {
+  const cars = league?.cars || [];
+  const ids = cars.map(car => car.id);
+  const index = new Map(ids.map((id, i) => [id, i]));
+  const results = new Map();
+  for (const match of league?.matches || []) {
+    const home = index.get(match.homeId), away = index.get(match.awayId);
+    if (home == null || away == null || home === away) continue;
+    const first = Math.min(home, away), second = Math.max(home, away);
+    const scored = Number.isFinite(match.homeGoals) && Number.isFinite(match.awayGoals) && match.homeGoals >= 0 && match.awayGoals >= 0;
+    results.set(first + ':' + second, scored ? (home === first ? [match.homeGoals, match.awayGoals] : [match.awayGoals, match.homeGoals]) : null);
+  }
+  const allMatches = [], remaining = [], recorded = [];
+  for (let home = 0; home < ids.length; home++) for (let away = home + 1; away < ids.length; away++) {
+    const score = results.get(home + ':' + away);
+    allMatches.push({ homeId:ids[home], awayId:ids[away], homeGoals:score?.[0] ?? null, awayGoals:score?.[1] ?? null });
+    if (score) recorded.push([home, away, ...score]);
+    else remaining.push([home, away]);
+  }
+  const standings = computeStandings(cars, allMatches);
+  const config = { numPromo:Math.min(numPromo || 0, ids.length), numRel:Math.min(requestedRel || 0, Math.max(0, ids.length - (numPromo || 0))) };
+  const confirmed = computeAuxMovementStatus(league, config, {allMatches, standings});
+  const byId = new Map(standings.map(row => [row.id, row]));
+  const key = JSON.stringify([leagueName, seasonNum, ids, config.numPromo, config.numRel, recorded]);
+  let seed = 2166136261;
+  for (let i = 0; i < key.length; i++) seed = Math.imul(seed ^ key.charCodeAt(i), 16777619) >>> 0;
+  return { key, ids, confirmed, complete:remaining.length === 0,
+    payload:{ ids, numPromo:config.numPromo, numRel:config.numRel, remaining,
+      base:ids.map(id => {const row = byId.get(id);return [row.pts, row.gf, row.ga];}),
+      // Même distribution que le simulateur de matchs ; générateur indépendant.
+      weights:SIM_GOAL_WEIGHTS, seed, trials:500 },
+  };
+}
+
+// Autonome pour pouvoir tourner dans un Worker, sans bloquer le classement.
+function createAuxForecastSimulation(payload) {
+  const {ids, numPromo, numRel, remaining, base, weights} = payload;
+  const trials = Math.max(1, payload.trials || 500), n = ids.length;
+  const promotion = new Uint32Array(n), relegation = new Uint32Array(n);
+  let iteration = 0, seed = payload.seed >>> 0;
+  function random() {
+    seed = (seed + 0x6D2B79F5) >>> 0;
+    let value = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    value ^= value + Math.imul(value ^ (value >>> 7), 61 | value);
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  }
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+  function goals() {
+    const target = random() * totalWeight;
+    let sum = 0;
+    for (let i = 0; i < weights.length; i++) { sum += weights[i]; if (target < sum) return i; }
+    return 0;
+  }
+  function step(batch = 8) {
+    for (let run = 0; run < batch && iteration < trials; run++, iteration++) {
+      const points = base.map(row => row[0]), gf = base.map(row => row[1]), ga = base.map(row => row[2]);
+      for (const [home, away] of remaining) {
+        const hg = goals(), ag = goals();
+        gf[home] += hg; ga[home] += ag; gf[away] += ag; ga[away] += hg;
+        if (hg > ag) points[home] += 3;
+        else if (hg < ag) points[away] += 3;
+        else { points[home]++; points[away]++; }
+      }
+      const order = Array.from({length:n}, (_, i) => i).sort((a, b) => points[b] - points[a] || (gf[b] - ga[b]) - (gf[a] - ga[a]) || gf[b] - gf[a] || a - b);
+      for (let i = 0; i < numPromo; i++) promotion[order[i]]++;
+      for (let i = n - numRel; i < n; i++) relegation[order[i]]++;
+    }
+    return iteration === trials;
+  }
+  function result() {
+    const values = {};
+    ids.forEach((id, i) => { values[id] = { promotion:100 * promotion[i] / Math.max(1, iteration), relegation:100 * relegation[i] / Math.max(1, iteration) }; });
+    return values;
+  }
+  return {step, result};
+}
+
+const auxForecastCache = new Map();
+function cacheAuxForecast(key, values) {
+  if (auxForecastCache.has(key)) auxForecastCache.delete(key);
+  auxForecastCache.set(key, values);
+  while (auxForecastCache.size > 8) auxForecastCache.delete(auxForecastCache.keys().next().value);
+}
+
+function useAuxMovementForecast(leagueName, seasonNum, league, config) {
+  const numPromo = config?.numPromo || 0, numRel = config?.numRel || 0;
+  const snapshot = React.useMemo(() => buildAuxForecastSnapshot(leagueName, seasonNum, league, numPromo, numRel),
+    [leagueName, seasonNum, league?.cars, league?.matches, numPromo, numRel]);
+  const [computed, setComputed] = React.useState({key:null, values:null});
+  React.useEffect(() => {
+    let cancelled = false, worker = null, workerURL = null, timer = null, fallbackStarted = false;
+    function stopWorker() { worker?.terminate(); worker = null; if (workerURL) { URL.revokeObjectURL(workerURL); workerURL = null; } }
+    function finish(values) {
+      if (cancelled) return;
+      cacheAuxForecast(snapshot.key, values);
+      setComputed({key:snapshot.key, values});
+      stopWorker();
+    }
+    const cached = auxForecastCache.get(snapshot.key);
+    if (cached) { setComputed({key:snapshot.key, values:cached}); return; }
+    // Un calendrier terminé n'a plus d'incertitude, donc pas de simulation.
+    if (snapshot.complete) {
+      const simulation = createAuxForecastSimulation({...snapshot.payload, trials:1});
+      simulation.step(1); finish(simulation.result()); return;
+    }
+    function startFallback() {
+      if (cancelled || fallbackStarted) return;
+      fallbackStarted = true; stopWorker();
+      const simulation = createAuxForecastSimulation(snapshot.payload);
+      function tick() {
+        if (cancelled) return;
+        const deadline = performance.now() + 5;
+        do { if (simulation.step(1)) { finish(simulation.result()); return; } } while (performance.now() < deadline);
+        timer = setTimeout(tick, 0);
+      }
+      timer = setTimeout(tick, 0);
+    }
+    try {
+      if (typeof Worker === 'undefined') startFallback();
+      else {
+        const body = 'const createSimulation = ' + createAuxForecastSimulation.toString() + ';self.onmessage = event => {try { const job = createSimulation(event.data); function tick() {try {if (job.step(12)) self.postMessage({values:job.result()}); else setTimeout(tick,0);} catch(error) {self.postMessage({error:true});}}tick();} catch(error) {self.postMessage({error:true});}};';
+        workerURL = URL.createObjectURL(new Blob([body], {type:'text/javascript'}));
+        worker = new Worker(workerURL);
+        worker.onmessage = event => event.data.error ? startFallback() : finish(event.data.values);
+        worker.onerror = event => { event.preventDefault(); startFallback(); };
+        worker.postMessage(snapshot.payload);
+      }
+    } catch { startFallback(); }
+    return () => { cancelled = true; stopWorker(); if (timer !== null) clearTimeout(timer); };
+  }, [snapshot]);
+  const values = computed.key === snapshot.key ? computed.values : auxForecastCache.get(snapshot.key);
+  return React.useMemo(() => {
+    const rows = {};
+    for (const id of snapshot.ids) rows[id] = {
+      ...values?.[id],
+      confirmed:snapshot.confirmed.promo.has(id) ? 'promoted' : snapshot.confirmed.rel.has(id) ? 'relegated' : null,
+      complete:snapshot.complete, noPromotion:numPromo === 0, noRelegation:numRel === 0,
+    };
+    return {rows};
+  }, [snapshot, values, numPromo, numRel]);
+}
+
+function formatAuxMovementChance(value, complete, impossible) {
+  if (impossible) return '0 %';
+  if (!Number.isFinite(value)) return '… %';
+  if (complete) return Math.round(value) + ' %';
+  if (value < 1) return '<1 %';
+  if (value > 99) return '>99 %';
+  return value.toLocaleString('fr-CA', {maximumFractionDigits:1}) + ' %';
+}
+
+function AuxMovementChances({chances}) {
+  if (!chances || chances.confirmed) return null;
+  return <span className="aux-movement-odds" aria-label="Estimations de promotion et de relégation">
+    <span style={{color:'#48da87'}} title="Chance estimée de promotion, recalculée après chaque résultat" aria-label={'Chance estimée de promotion : ' + formatAuxMovementChance(chances.promotion, chances.complete, chances.noPromotion)}>
+      {formatAuxMovementChance(chances.promotion, chances.complete, chances.noPromotion)}
+    </span>
+    <span style={{color:'#ff7770'}} title={chances.noRelegation ? 'Aucune relégation prévue dans cette ligue' : 'Risque estimé de relégation, recalculé après chaque résultat'} aria-label={'Chance estimée de relégation : ' + formatAuxMovementChance(chances.relegation, chances.complete, chances.noRelegation)}>
+      {formatAuxMovementChance(chances.relegation, chances.complete, chances.noRelegation)}
+    </span>
+  </span>;
+}
+
 function simulateGroupProbabilities(groupCars, matches, trials = 500) {
   const played = matches.filter(m => m.homeGoals !== null);
   const remaining = matches.filter(m => m.homeGoals === null);
@@ -1509,6 +1702,8 @@ function computeBonusPoints(season, leagueName) {
 
 const css = `
   @import url('https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Rajdhani:wght@400;500;600;700&family=Oswald:wght@500;600;700&display=swap');
+
+  .aux-movement-odds { display:inline-flex;align-items:center;gap:7px;flex-shrink:0;font-size:12px;font-weight:700;line-height:1.25;font-variant-numeric:tabular-nums;white-space:nowrap; }
 
   @keyframes slideIn {
     from { transform: translateY(-20px); opacity: 0; }
@@ -4674,7 +4869,11 @@ function CarThumb({ photo, size = 52, onClick }) {
   );
 }
 
-function LeaderboardRow({ rank, rankDiff, name, photo, badge, streakBadge, recentForm, pts, w, d, l, gf, ga, gp, bp, onClick, borderColor, noStatsToggle, flagCode }) {
+function LeaderboardRow({ rank, rankDiff, name, photo, badge:originalBadge, streakBadge, recentForm, pts, w, d, l, gf, ga, gp, bp, onClick, borderColor, noStatsToggle, flagCode, movementChances }) {
+  const badge = movementChances?.confirmed === 'promoted'
+    ? {label:'▲ PROMU', bg:'rgba(39,174,96,0.25)', color:'var(--green)'}
+    : movementChances?.confirmed === 'relegated'
+      ? {label:'⬇ RELÉGUÉ', bg:'rgba(192,57,43,0.25)', color:'#e74c3c'} : originalBadge;
   const [showStats, setShowStats] = React.useState(false);
   const diff = (gf ?? 0) - (ga ?? 0);
   const ROW_H = 98;
@@ -4729,11 +4928,12 @@ function LeaderboardRow({ rank, rankDiff, name, photo, badge, streakBadge, recen
             </div>
           )}
           <div style={{ fontWeight:700, fontSize: name.length > 14 ? (name.length > 18 ? 14 : 16) : 22, color:'var(--text)', whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis', lineHeight:1.2 }}>{name}</div>
-          {(badge || streakBadge) && (
-            <div style={{ display:'flex', alignItems:'center', gap:3, marginTop:2, flexWrap:'nowrap', overflow:'hidden' }}>
+          {(badge || streakBadge || movementChances) && (
+            <div style={{ display:'flex', alignItems:'center', gap:movementChances ? 5 : 3, marginTop:2, flexWrap:movementChances ? 'wrap' : 'nowrap', overflow:'hidden' }}>
               {badge && (
                 <span style={{ display:'inline-block', flexShrink:0, padding:'2px 6px', borderRadius:3, fontSize:11, fontFamily:"'Bebas Neue',sans-serif", letterSpacing:1, background:badge.bg, color:badge.color }}>{badge.label}</span>
               )}
+              <AuxMovementChances chances={movementChances} />
               {streakBadge && (
                 <span className={streakBadge.color === '#5dade2' ? 'badge-ice' : 'badge-fire'}
                   style={{ display:'inline-block', flexShrink:1, minWidth:0, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap', padding:'1px 5px', borderRadius:3, fontSize:9, fontFamily:"'Bebas Neue',sans-serif", letterSpacing:1, background:`${streakBadge.color}22`, color:streakBadge.color }}>{streakBadge.icon} {streakBadge.label}</span>
@@ -6608,42 +6808,7 @@ function AppInner() {
   for (let _i = 1; _i <= 12; _i++) AUX_NOTIF_CONFIG[`Actuelles ${_i}`] = { numPromo: 4, numRel: 0 };
 
   function computeAuxStatus(leagueName, prepared = null) {
-    const { numPromo, numRel:requestedRel } = AUX_NOTIF_CONFIG[leagueName] || {};
-    const league = currentSeason?.leagues[leagueName];
-    const promoSet = new Set(), relSet = new Set();
-    if (!league?.cars?.length) return { promo: promoSet, rel: relSet };
-    const numRel = Math.min(requestedRel || 0, Math.max(0, league.cars.length - (numPromo || 0)));
-    const played = league.matches || [];
-    const allMatches = prepared?.allMatches ?? genRoundRobin(league.cars).map(m => {
-      const p = findPlayedMatch(played, m);
-      return p ? { ...m, homeGoals: p.homeGoals, awayGoals: p.awayGoals } : m;
-    });
-    const totalCount = allMatches.length;
-    const playedCount = allMatches.filter(m => m.homeGoals !== null).length;
-    const allDone = totalCount > 0 && playedCount === totalCount;
-    const standings = prepared?.standings ?? computeStandings(league.cars, allMatches);
-    const tot = standings.length;
-    const totalPer = league.cars.length - 1;
-    const firstOut = standings[numPromo];
-    const lastSafe = numRel > 0 ? standings[tot - numRel - 1] : null;
-    standings.forEach((s, i) => {
-      const rank = i + 1;
-      const myRemain = totalPer - (s.gp || 0);
-      if (numPromo > 0 && rank <= numPromo) {
-        const foRemain = firstOut ? totalPer - (firstOut.gp || 0) : 0;
-        const confirmed = allDone
-          || !firstOut
-          || (foRemain === 0 ? s.pts >= firstOut.pts : s.pts > firstOut.pts + foRemain * 3);
-        if (confirmed) promoSet.add(s.id);
-      }
-      if (numRel > 0 && rank > tot - numRel) {
-        const confirmed = allDone
-          || !lastSafe
-          || (myRemain === 0 ? s.pts <= lastSafe.pts : s.pts + myRemain * 3 < lastSafe.pts);
-        if (confirmed) relSet.add(s.id);
-      }
-    });
-    return { promo: promoSet, rel: relSet };
+    return computeAuxMovementStatus(currentSeason?.leagues[leagueName], AUX_NOTIF_CONFIG[leagueName], prepared);
   }
 
   const auxStatusRef = useRef({});
@@ -12340,6 +12505,7 @@ function AppInner() {
     const league = currentSeason.leagues['Successeurs'];
     const cars = league?.cars || [];
     const playedMatches = league?.matches || []; // Seulement les joués
+    const movementForecast = useAuxMovementForecast(leagueName, currentSeason.season, league, AUX_NOTIF_CONFIG[leagueName]);
     const [subTab, setSubTab] = [succSubTab, setSuccSubTab];
     const [openDay, setOpenDay] = [succOpenDay, setSuccOpenDay];
     const [search, setSearch] = useState('');
@@ -12484,6 +12650,7 @@ function AppInner() {
                         {rank === 25 && <div className="zone-separator" />}
                         {rank === (total - 11) && <div className="zone-separator" />}
                         <LeaderboardRow
+                          movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={leagueName}
                           flagCode={getBrandCountry(getCarBrand(s.id))}
@@ -12935,6 +13102,7 @@ function AppInner() {
     const league = currentSeason.leagues[leagueName];
     const cars = league?.cars || [];
     const playedMatches = league?.matches || [];
+    const movementForecast = useAuxMovementForecast(leagueName, currentSeason.season, league, AUX_NOTIF_CONFIG[leagueName]);
     const [search, setSearch] = useState('');
     const [matchSearch, setMatchSearch] = useState('');
 
@@ -13055,6 +13223,7 @@ function AppInner() {
                         {rank === 13 && <div className="zone-separator" />}
                         {rank === (total - 15) && <div className="zone-separator" />}
                         <LeaderboardRow
+                          movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
                           flagCode={getBrandCountry(getCarBrand(s.id))}
@@ -13192,6 +13361,7 @@ function AppInner() {
     const league = currentSeason.leagues[leagueName];
     const cars = league?.cars || [];
     const playedMatches = league?.matches || [];
+    const movementForecast = useAuxMovementForecast(leagueName, currentSeason.season, league, AUX_NOTIF_CONFIG[leagueName]);
     const [search, setSearch] = useState('');
     const [matchSearch, setMatchSearch] = useState('');
 
@@ -13301,6 +13471,7 @@ function AppInner() {
                         {rank === 17 && <div className="zone-separator" />}
                         {rank === 49 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
                           flagCode={getBrandCountry(getCarBrand(s.id))}
@@ -13434,6 +13605,7 @@ function AppInner() {
     const league = currentSeason.leagues[leagueName];
     const cars = league?.cars || [];
     const playedMatches = league?.matches || [];
+    const movementForecast = useAuxMovementForecast(leagueName, currentSeason.season, league, AUX_NOTIF_CONFIG[leagueName]);
     const [search, setSearch] = useState('');
     const [matchSearch, setMatchSearch] = useState('');
     const getName = id => cars.find(c => c.id === id)?.name || id;
@@ -13542,6 +13714,7 @@ function AppInner() {
                         {rank === 17 && <div className="zone-separator" />}
                         {rank === 25 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
                           flagCode={getBrandCountry(getCarBrand(s.id))}
@@ -13650,6 +13823,7 @@ function AppInner() {
     const league = currentSeason.leagues[leagueName];
     const cars = league?.cars || [];
     const playedMatches = league?.matches || [];
+    const movementForecast = useAuxMovementForecast(leagueName, currentSeason.season, league, AUX_NOTIF_CONFIG[leagueName]);
     const [search, setSearch] = useState('');
     const [matchSearch, setMatchSearch] = useState('');
     const getName = id => cars.find(c => c.id === id)?.name || id;
@@ -13758,6 +13932,7 @@ function AppInner() {
                         {rank === 9 && <div className="zone-separator" />}
                         {rank === 17 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
                           flagCode={getBrandCountry(getCarBrand(s.id))}
@@ -13866,6 +14041,7 @@ function AppInner() {
     const league = currentSeason.leagues[leagueName];
     const cars = league?.cars || [];
     const playedMatches = league?.matches || [];
+    const movementForecast = useAuxMovementForecast(leagueName, currentSeason.season, league, AUX_NOTIF_CONFIG[leagueName]);
     const [search, setSearch] = useState('');
     const [matchSearch, setMatchSearch] = useState('');
     const getName = id => cars.find(c => c.id === id)?.name || id;
@@ -13974,6 +14150,7 @@ function AppInner() {
                         {rank === 17 && <div className="zone-separator" />}
                         {rank === 33 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
                           flagCode={getBrandCountry(getCarBrand(s.id))}
@@ -14082,6 +14259,7 @@ function AppInner() {
     const league = currentSeason.leagues[leagueName];
     const cars = league?.cars || [];
     const playedMatches = league?.matches || [];
+    const movementForecast = useAuxMovementForecast(leagueName, currentSeason.season, league, AUX_NOTIF_CONFIG[leagueName]);
     const [search, setSearch] = useState('');
     const [matchSearch, setMatchSearch] = useState('');
     const getName = id => cars.find(c => c.id === id)?.name || id;
@@ -14190,6 +14368,7 @@ function AppInner() {
                         {rank === 33 && <div className="zone-separator" />}
                         {rank === 49 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
                           flagCode={getBrandCountry(getCarBrand(s.id))}
@@ -14298,6 +14477,7 @@ function AppInner() {
     const league = currentSeason.leagues[leagueName];
     const cars = league?.cars || [];
     const playedMatches = league?.matches || [];
+    const movementForecast = useAuxMovementForecast(leagueName, currentSeason.season, league, AUX_NOTIF_CONFIG[leagueName]);
     const [search, setSearch] = useState('');
     const [matchSearch, setMatchSearch] = useState('');
     const getName = id => cars.find(c => c.id === id)?.name || id;
@@ -14406,6 +14586,7 @@ function AppInner() {
                         {rank === 17 && <div className="zone-separator" />}
                         {rank === 49 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
                           flagCode={getBrandCountry(getCarBrand(s.id))}
@@ -14514,6 +14695,7 @@ function AppInner() {
     const league = currentSeason.leagues[leagueName];
     const cars = league?.cars || [];
     const playedMatches = league?.matches || [];
+    const movementForecast = useAuxMovementForecast(leagueName, currentSeason.season, league, AUX_NOTIF_CONFIG[leagueName]);
     const [search, setSearch] = useState('');
     const [matchSearch, setMatchSearch] = useState('');
     const getName = id => cars.find(c => c.id === id)?.name || id;
@@ -14622,6 +14804,7 @@ function AppInner() {
                         {rank === 17 && <div className="zone-separator" />}
                         {rank === 25 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
                           flagCode={getBrandCountry(getCarBrand(s.id))}
@@ -14730,6 +14913,7 @@ function AppInner() {
     const league = currentSeason.leagues[leagueName];
     const cars = league?.cars || [];
     const playedMatches = league?.matches || [];
+    const movementForecast = useAuxMovementForecast(leagueName, currentSeason.season, league, AUX_NOTIF_CONFIG[leagueName]);
     const [search, setSearch] = useState('');
     const [matchSearch, setMatchSearch] = useState('');
     const getName = id => cars.find(c => c.id === id)?.name || id;
@@ -14838,6 +15022,7 @@ function AppInner() {
                         {rank === 9 && <div className="zone-separator" />}
                         {rank === 17 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
                           flagCode={getBrandCountry(getCarBrand(s.id))}
@@ -14946,6 +15131,7 @@ function AppInner() {
     const league = currentSeason.leagues[leagueName];
     const cars = league?.cars || [];
     const playedMatches = league?.matches || [];
+    const movementForecast = useAuxMovementForecast(leagueName, currentSeason.season, league, AUX_NOTIF_CONFIG[leagueName]);
     const [search, setSearch] = useState('');
     const [matchSearch, setMatchSearch] = useState('');
     const getName = id => cars.find(c => c.id === id)?.name || id;
@@ -15057,6 +15243,7 @@ function AppInner() {
                         {rank === numPromoCB + 1 && <div className="zone-separator" />}
                         {rank === relBoundaryCB + 1 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
                           flagCode={getBrandCountry(getCarBrand(s.id))}
@@ -15165,6 +15352,7 @@ function AppInner() {
     const league = currentSeason.leagues[leagueName];
     const cars = league?.cars || [];
     const playedMatches = league?.matches || [];
+    const movementForecast = useAuxMovementForecast(leagueName, currentSeason.season, league, AUX_NOTIF_CONFIG[leagueName]);
     const [search, setSearch] = useState('');
     const [matchSearch, setMatchSearch] = useState('');
     const getName = id => cars.find(c => c.id === id)?.name || id;
@@ -15276,6 +15464,7 @@ function AppInner() {
                         {rank === numPromoIM + 1 && <div className="zone-separator" />}
                         {rank === relBoundaryIM + 1 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
                           flagCode={getBrandCountry(getCarBrand(s.id))}
@@ -15384,6 +15573,7 @@ function AppInner() {
     const {numPromo, numRel} = lowerLeagueRules(currentSeason.season, leagueName);
     const cars = league?.cars || [];
     const playedMatches = league?.matches || [];
+    const movementForecast = useAuxMovementForecast(leagueName, currentSeason.season, league, AUX_NOTIF_CONFIG[leagueName]);
     const [search, setSearch] = useState('');
     const [matchSearch, setMatchSearch] = useState('');
     const getName = id => cars.find(c => c.id === id)?.name || id;
@@ -15488,6 +15678,7 @@ function AppInner() {
                         {rank === numPromo + 1 && <div className="zone-separator" />}
                         {numRel > 0 && rank === relBoundary + 1 && relBoundary !== numPromo && <div className="zone-separator" />}
                         <LeaderboardRow
+                          movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={leagueName}
                           flagCode={getBrandCountry(getCarBrand(s.id))}
@@ -15595,6 +15786,7 @@ function AppInner() {
     const league = currentSeason.leagues[leagueName];
     const cars = league?.cars || [];
     const playedMatches = league?.matches || [];
+    const movementForecast = useAuxMovementForecast(leagueName, currentSeason.season, league, AUX_NOTIF_CONFIG[leagueName]);
     const [search, setSearch] = useState('');
     const [matchSearch, setMatchSearch] = useState('');
 
@@ -15706,6 +15898,7 @@ function AppInner() {
                         <React.Fragment key={s.id}>
                         {rank === 5 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={leagueName}
                           flagCode={getBrandCountry(getCarBrand(s.id))}
