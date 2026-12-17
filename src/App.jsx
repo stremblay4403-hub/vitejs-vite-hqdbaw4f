@@ -4875,7 +4875,7 @@ function CarThumb({ photo, size = 52, onClick }) {
   );
 }
 
-// Un seul observateur pour le classement : les photos éloignées ne sont pas décodées d'un coup.
+// Un seul observateur pour le classement : il surveille les reprises, sans retarder les images.
 const standingsPhotoWatchers = new Map();
 let standingsPhotoObserver = null;
 function resumeStandingsPhotos(event) {
@@ -4913,19 +4913,16 @@ function observeStandingsPhoto(element, notify) {
 }
 
 // Les essais concernent seulement l'affichage local. La photo enregistrée ne change jamais.
-function StandingsPhoto({photo, name}) {
+function StandingsPhoto({photo, name, priority = false}) {
   const containerRef = React.useRef(null), imageRef = React.useRef(null);
   const nearbyRef = React.useRef(false), retriesRef = React.useRef(0), actionsRef = React.useRef(null);
-  const [activated, setActivated] = React.useState(false);
   const [attempt, setAttempt] = React.useState(0);
   const [status, setStatus] = React.useState('loading');
   React.useEffect(() => observeStandingsPhoto(containerRef.current, (near, reason) => {
     nearbyRef.current = near;
-    if (near) setActivated(true);
     actionsRef.current?.inspect(reason);
   }), []);
   React.useEffect(() => {
-    if (!activated) return;
     const image = imageRef.current;
     let alive = true, settled = false, timer = null;
     const clearTimer = () => { if (timer !== null) clearTimeout(timer); timer = null; };
@@ -4955,12 +4952,13 @@ function StandingsPhoto({photo, name}) {
       // Une coupure réseau peut être réparée sans quitter la ligue.
       if (settled && reason === 'online' && image.naturalWidth === 0) { restart(true); return; }
       if (settled) return;
+      if (image.complete && image.naturalWidth > 0) { ready(); return; }
       if (!nearbyRef.current || document.visibilityState === 'hidden') { clearTimer(); return; }
-      if (image.complete) { if (image.naturalWidth > 0) ready(); else failed(); return; }
+      if (image.complete) { failed(); return; }
       if (timer === null) timer = setTimeout(() => {
         timer = null;
         if (!alive || settled || !nearbyRef.current || document.visibilityState === 'hidden') return;
-        // Sans IntersectionObserver, ne pas relancer une photo encore hors écran en lazy loading.
+        // Ne pas relancer une photo que le navigateur garde encore hors écran en lazy loading.
         const rect = containerRef.current?.getBoundingClientRect();
         if (rect && rect.bottom >= -300 && rect.top <= window.innerHeight + 300) restart();
       }, 15000);
@@ -4974,15 +4972,14 @@ function StandingsPhoto({photo, name}) {
       image.removeEventListener('load', loaded); image.removeEventListener('error', failed);
       if (actionsRef.current === actions) actionsRef.current = null;
     };
-  }, [activated, attempt, photo]);
-  return <div ref={containerRef} className="standings-photo" aria-busy={activated && status === 'loading'} style={{width:'100%', height:'100%', position:'relative'}}>
-    {activated && <img key={attempt} ref={imageRef} src={photo} alt="" loading={typeof IntersectionObserver === 'undefined' ? 'lazy' : 'eager'} decoding="async"
-      style={{width:'100%', height:'100%', objectFit:'cover', objectPosition:'center', display:'block', opacity:status === 'ready' ? 1 : 0}} />}
-    {status !== 'ready' && <div style={{position:'absolute', inset:0, display:'flex', alignItems:'center', justifyContent:'center', padding:8, color:'var(--text-dim)', fontSize:11, textAlign:'center', pointerEvents:status === 'error' ? 'auto' : 'none'}}>
-      {status === 'error'
-        ? <button type="button" aria-label={'Réessayer la photo de ' + name} onClick={event => {event.stopPropagation(); actionsRef.current?.retry();}}
-            style={{border:'1px solid var(--gold-dim)', borderRadius:6, background:'var(--dark2)', color:'var(--gold2)', padding:'8px 10px', font:'inherit', cursor:'pointer'}}>↻ Réessayer la photo</button>
-        : <span aria-hidden="true">Chargement…</span>}
+  }, [attempt, photo]);
+  return <div ref={containerRef} className="standings-photo" aria-busy={status === 'loading'} style={{width:'100%', height:'100%', position:'relative'}}>
+    {/* La source existe dès le premier rendu. Aucune opacité ne masque une image déjà disponible. */}
+    <img key={attempt} ref={imageRef} src={photo} alt="" loading={priority ? 'eager' : 'lazy'} decoding="async"
+      style={{width:'100%', height:'100%', objectFit:'cover', objectPosition:'center', display:'block'}} />
+    {status === 'error' && <div style={{position:'absolute', inset:0, display:'flex', alignItems:'center', justifyContent:'center', padding:8, fontSize:11, textAlign:'center', background:'var(--dark3)'}}>
+      <button type="button" aria-label={'Réessayer la photo de ' + name} onClick={event => {event.stopPropagation(); actionsRef.current?.retry();}}
+        style={{border:'1px solid var(--gold-dim)', borderRadius:6, background:'var(--dark2)', color:'var(--gold2)', padding:'8px 10px', font:'inherit', cursor:'pointer'}}>↻ Réessayer la photo</button>
     </div>}
   </div>;
 }
@@ -5033,7 +5030,7 @@ function LeaderboardRow({ rank, rankDiff, name, photo, badge:originalBadge, stre
       {/* Image */}
       <div className="photo-vignette" style={{ width:`clamp(96px, 40vw, ${PHOTO_W}px)`, flexShrink:0, overflow:'hidden', background:'var(--dark3)', cursor:'pointer', position:'relative' }} onClick={onClick}>
         {photo
-          ? (recoverPhoto ? <StandingsPhoto key={photo} photo={photo} name={name} /> : <img src={photo} alt="" style={{ width:'100%', height:'100%', objectFit:'cover', objectPosition:'center', display:'block' }} />)
+          ? (recoverPhoto ? <StandingsPhoto key={photo} photo={photo} name={name} priority={rank <= 20} /> : <img src={photo} alt="" style={{ width:'100%', height:'100%', objectFit:'cover', objectPosition:'center', display:'block' }} />)
           : <div style={{ width:'100%', height:'100%', display:'flex', alignItems:'center', justifyContent:'center', fontSize:28 }}>🚗</div>}
       </div>
 
