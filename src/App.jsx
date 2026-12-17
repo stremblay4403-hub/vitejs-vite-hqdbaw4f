@@ -6607,21 +6607,21 @@ function AppInner() {
   };
   for (let _i = 1; _i <= 12; _i++) AUX_NOTIF_CONFIG[`Actuelles ${_i}`] = { numPromo: 4, numRel: 0 };
 
-  function computeAuxStatus(leagueName) {
+  function computeAuxStatus(leagueName, prepared = null) {
     const { numPromo, numRel:requestedRel } = AUX_NOTIF_CONFIG[leagueName] || {};
     const league = currentSeason?.leagues[leagueName];
     const promoSet = new Set(), relSet = new Set();
     if (!league?.cars?.length) return { promo: promoSet, rel: relSet };
     const numRel = Math.min(requestedRel || 0, Math.max(0, league.cars.length - (numPromo || 0)));
     const played = league.matches || [];
-    const allMatches = genRoundRobin(league.cars).map(m => {
+    const allMatches = prepared?.allMatches ?? genRoundRobin(league.cars).map(m => {
       const p = findPlayedMatch(played, m);
       return p ? { ...m, homeGoals: p.homeGoals, awayGoals: p.awayGoals } : m;
     });
     const totalCount = allMatches.length;
     const playedCount = allMatches.filter(m => m.homeGoals !== null).length;
     const allDone = totalCount > 0 && playedCount === totalCount;
-    const standings = computeStandings(league.cars, allMatches);
+    const standings = prepared?.standings ?? computeStandings(league.cars, allMatches);
     const tot = standings.length;
     const totalPer = league.cars.length - 1;
     const firstOut = standings[numPromo];
@@ -15410,6 +15410,9 @@ function AppInner() {
       return { ...car, pts: w * 3 + d, w, d, l, gf, ga, diff: gf - ga, gp: w + d + l };
     }).sort((a, b) => b.pts - a.pts || b.diff - a.diff || b.gf - a.gf);
 
+    // Même confirmation mathématique que les notifications, à partir des stats déjà calculées.
+    const movementStatus = computeAuxStatus(leagueName, { allMatches, standings });
+
     const filteredStandings = search ? standings.filter(c => c.name.toLowerCase().includes(search.toLowerCase())) : standings;
     const playedCount = allMatches.filter(m => m.homeGoals !== null).length;
     const totalCount = allMatches.length;
@@ -15472,9 +15475,8 @@ function AppInner() {
                       const relBoundary = Math.max(numPromo, cars.length - numRel);
                       const inZonePromo = rank <= numPromo;
                       const inZoneRel = numRel > 0 && rank > relBoundary;
-                      const finished = totalCount > 0 && playedCount === totalCount;
-                      const promoted = inZonePromo && finished;
-                      const relegated = inZoneRel && finished;
+                      const promoted = movementStatus.promo.has(s.id);
+                      const relegated = movementStatus.rel.has(s.id);
                       const borderColor = inZonePromo ? 'var(--green)' : inZoneRel ? '#e74c3c' : 'transparent';
                       const badge = promoted ? { label:'▲ PROMU', bg:'rgba(39,174,96,0.25)', color:'var(--green)' }
                                   : relegated ? { label:'⬇ RELÉGUÉ', bg:'rgba(192,57,43,0.25)', color:'#e74c3c' }
