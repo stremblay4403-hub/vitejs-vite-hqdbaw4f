@@ -4912,27 +4912,41 @@ function observeStandingsPhoto(element, notify) {
   };
 }
 
+// Une relance d'une URL Cloudinary publique doit échapper à la requête précédente bloquée.
+// Les autres URL (signées, privées, locales…) restent strictement identiques.
+function standingsPhotoAttemptSource(photo, attempt, nonce = Date.now()) {
+  if (!attempt) return photo;
+  try {
+    const url = new URL(photo);
+    if (url.origin !== 'https://res.cloudinary.com' || url.search || url.hash ||
+        !/^\/[\w-]+\/image\/upload\/v\d+\//.test(url.pathname)) return photo;
+    url.searchParams.set('_tdv_retry', String(nonce) + '-' + attempt);
+    return url.href;
+  } catch { return photo; }
+}
+
 // Les essais concernent seulement l'affichage local. La photo enregistrée ne change jamais.
 function StandingsPhoto({photo, name, priority = false}) {
   const containerRef = React.useRef(null), imageRef = React.useRef(null);
   const nearbyRef = React.useRef(false), retriesRef = React.useRef(0), actionsRef = React.useRef(null);
   const [attempt, setAttempt] = React.useState(0);
   const [status, setStatus] = React.useState('loading');
+  const imageSource = React.useMemo(() => standingsPhotoAttemptSource(photo, attempt), [photo, attempt]);
   React.useEffect(() => observeStandingsPhoto(containerRef.current, (near, reason) => {
     nearbyRef.current = near;
     actionsRef.current?.inspect(reason);
   }), []);
   React.useEffect(() => {
     const image = imageRef.current;
-    let alive = true, settled = false, timer = null;
+    let alive = true, settled = false, timer = null, decoding = false, decodeVersion = 0;
     const clearTimer = () => { if (timer !== null) clearTimeout(timer); timer = null; };
     function ready() {
       if (!alive || settled) return;
-      settled = true; clearTimer(); setStatus('ready');
+      settled = true; decoding = false; clearTimer(); setStatus('ready');
     }
     function restart(manual = false) {
       if (!alive) return;
-      clearTimer();
+      clearTimer(); decodeVersion++;
       if (!manual && retriesRef.current >= 2) { settled = true; setStatus('error'); return; }
       if (manual) retriesRef.current = 0;
       else retriesRef.current++;
@@ -4940,25 +4954,37 @@ function StandingsPhoto({photo, name, priority = false}) {
     }
     function failed() {
       if (!alive || settled) return;
-      clearTimer();
+      clearTimer(); decoding = false; decodeVersion++;
       if (retriesRef.current >= 2) { settled = true; setStatus('error'); return; }
       if (nearbyRef.current && document.visibilityState !== 'hidden') {
         timer = setTimeout(() => restart(), retriesRef.current === 0 ? 800 : 2200);
       }
     }
-    function loaded() { if (image.naturalWidth > 0) ready(); else failed(); }
+    function loaded() {
+      if (!alive || settled || decoding) return;
+      if (image.naturalWidth <= 0) { failed(); return; }
+      if (typeof image.decode !== 'function') { ready(); return; }
+      // `load` et naturalWidth ne garantissent pas que Safari a terminé de décoder la photo.
+      decoding = true; clearTimer();
+      const version = ++decodeVersion;
+      timer = setTimeout(() => { if (alive && version === decodeVersion) failed(); }, 10000);
+      try {
+        Promise.resolve(image.decode()).then(() => {
+          if (!alive || version !== decodeVersion) return;
+          if (image.naturalWidth > 0) ready(); else failed();
+        }, () => { if (alive && version === decodeVersion) failed(); });
+      } catch { failed(); }
+    }
     function inspect(reason) {
       if (!alive) return;
-      // Une coupure réseau peut être réparée sans quitter la ligue.
       if (settled && reason === 'online' && image.naturalWidth === 0) { restart(true); return; }
-      if (settled) return;
-      if (image.complete && image.naturalWidth > 0) { ready(); return; }
+      if (settled || decoding) return;
+      if (image.complete && image.naturalWidth > 0) { loaded(); return; }
       if (!nearbyRef.current || document.visibilityState === 'hidden') { clearTimer(); return; }
       if (image.complete) { failed(); return; }
       if (timer === null) timer = setTimeout(() => {
         timer = null;
         if (!alive || settled || !nearbyRef.current || document.visibilityState === 'hidden') return;
-        // Ne pas relancer une photo que le navigateur garde encore hors écran en lazy loading.
         const rect = containerRef.current?.getBoundingClientRect();
         if (rect && rect.bottom >= -300 && rect.top <= window.innerHeight + 300) restart();
       }, 15000);
@@ -4966,17 +4992,19 @@ function StandingsPhoto({photo, name, priority = false}) {
     image.addEventListener('load', loaded); image.addEventListener('error', failed);
     const actions = {inspect, retry:() => restart(true)};
     actionsRef.current = actions;
-    inspect(); // Le cache peut avoir terminé le chargement avant l'installation des écouteurs.
+    inspect();
     return () => {
-      alive = false; clearTimer();
+      alive = false; decodeVersion++; clearTimer();
       image.removeEventListener('load', loaded); image.removeEventListener('error', failed);
       if (actionsRef.current === actions) actionsRef.current = null;
     };
-  }, [attempt, photo]);
-  return <div ref={containerRef} className="standings-photo" aria-busy={status === 'loading'} style={{width:'100%', height:'100%', position:'relative'}}>
-    {/* La source existe dès le premier rendu. Aucune opacité ne masque une image déjà disponible. */}
-    <img key={attempt} ref={imageRef} src={photo} alt="" loading={priority ? 'eager' : 'lazy'} decoding="async"
-      style={{width:'100%', height:'100%', objectFit:'cover', objectPosition:'center', display:'block'}} />
+  }, [attempt, imageSource]);
+  return <div ref={containerRef} className="standings-photo" aria-busy={status === 'loading'} style={{width:'100%', height:'100%', position:'relative',
+    // Une fois décodée, peindre la même photo en fond évite le calque <img> parfois noir sur iOS.
+    backgroundImage:status === 'ready' ? 'url(' + JSON.stringify(imageSource) + ')' : undefined,
+    backgroundSize:'cover', backgroundPosition:'center', backgroundRepeat:'no-repeat'}}>
+    <img key={attempt} ref={imageRef} src={imageSource} alt="" loading={priority ? 'eager' : 'lazy'} decoding="sync"
+      style={{width:'100%', height:'100%', objectFit:'cover', objectPosition:'center', display:'block', visibility:status === 'ready' ? 'hidden' : 'visible'}} />
     {status === 'error' && <div style={{position:'absolute', inset:0, display:'flex', alignItems:'center', justifyContent:'center', padding:8, fontSize:11, textAlign:'center', background:'var(--dark3)'}}>
       <button type="button" aria-label={'Réessayer la photo de ' + name} onClick={event => {event.stopPropagation(); actionsRef.current?.retry();}}
         style={{border:'1px solid var(--gold-dim)', borderRadius:6, background:'var(--dark2)', color:'var(--gold2)', padding:'8px 10px', font:'inherit', cursor:'pointer'}}>↻ Réessayer la photo</button>
