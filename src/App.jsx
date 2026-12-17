@@ -2634,6 +2634,12 @@ const css = `
     transform: translateZ(0);
   }
 
+  /* Le classement garde ses animations, sans créer un calque GPU par photo sur iOS. */
+  .photo-vignette .standings-photo img {
+    -webkit-backface-visibility: visible; backface-visibility: visible;
+    transform: none;
+  }
+
   .car-tilt-wrap { perspective: 600px; }
   .car-tilt {
     transition: transform 0.25s ease, box-shadow 0.25s ease;
@@ -4869,7 +4875,119 @@ function CarThumb({ photo, size = 52, onClick }) {
   );
 }
 
-function LeaderboardRow({ rank, rankDiff, name, photo, badge:originalBadge, streakBadge, recentForm, pts, w, d, l, gf, ga, gp, bp, onClick, borderColor, noStatsToggle, flagCode, movementChances }) {
+// Un seul observateur pour le classement : les photos éloignées ne sont pas décodées d'un coup.
+const standingsPhotoWatchers = new Map();
+let standingsPhotoObserver = null;
+function resumeStandingsPhotos(event) {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  for (const watcher of standingsPhotoWatchers.values()) if (watcher.near) watcher.notify(true, event.type);
+}
+function observeStandingsPhoto(element, notify) {
+  const watcher = {near:false, notify};
+  standingsPhotoWatchers.set(element, watcher);
+  if (standingsPhotoWatchers.size === 1) {
+    window.addEventListener('online', resumeStandingsPhotos);
+    window.addEventListener('pageshow', resumeStandingsPhotos);
+    document.addEventListener('visibilitychange', resumeStandingsPhotos);
+  }
+  if (typeof IntersectionObserver === 'undefined') { watcher.near = true; notify(true); }
+  else {
+    if (!standingsPhotoObserver) standingsPhotoObserver = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const current = standingsPhotoWatchers.get(entry.target);
+        if (current) { current.near = entry.isIntersecting; current.notify(entry.isIntersecting); }
+      }
+    }, {rootMargin:'300px 0px'});
+    standingsPhotoObserver.observe(element);
+  }
+  return () => {
+    standingsPhotoObserver?.unobserve(element);
+    standingsPhotoWatchers.delete(element);
+    if (standingsPhotoWatchers.size === 0) {
+      standingsPhotoObserver?.disconnect(); standingsPhotoObserver = null;
+      window.removeEventListener('online', resumeStandingsPhotos);
+      window.removeEventListener('pageshow', resumeStandingsPhotos);
+      document.removeEventListener('visibilitychange', resumeStandingsPhotos);
+    }
+  };
+}
+
+// Les essais concernent seulement l'affichage local. La photo enregistrée ne change jamais.
+function StandingsPhoto({photo, name}) {
+  const containerRef = React.useRef(null), imageRef = React.useRef(null);
+  const nearbyRef = React.useRef(false), retriesRef = React.useRef(0), actionsRef = React.useRef(null);
+  const [activated, setActivated] = React.useState(false);
+  const [attempt, setAttempt] = React.useState(0);
+  const [status, setStatus] = React.useState('loading');
+  React.useEffect(() => observeStandingsPhoto(containerRef.current, (near, reason) => {
+    nearbyRef.current = near;
+    if (near) setActivated(true);
+    actionsRef.current?.inspect(reason);
+  }), []);
+  React.useEffect(() => {
+    if (!activated) return;
+    const image = imageRef.current;
+    let alive = true, settled = false, timer = null;
+    const clearTimer = () => { if (timer !== null) clearTimeout(timer); timer = null; };
+    function ready() {
+      if (!alive || settled) return;
+      settled = true; clearTimer(); setStatus('ready');
+    }
+    function restart(manual = false) {
+      if (!alive) return;
+      clearTimer();
+      if (!manual && retriesRef.current >= 2) { settled = true; setStatus('error'); return; }
+      if (manual) retriesRef.current = 0;
+      else retriesRef.current++;
+      settled = true; setStatus('loading'); setAttempt(value => value + 1);
+    }
+    function failed() {
+      if (!alive || settled) return;
+      clearTimer();
+      if (retriesRef.current >= 2) { settled = true; setStatus('error'); return; }
+      if (nearbyRef.current && document.visibilityState !== 'hidden') {
+        timer = setTimeout(() => restart(), retriesRef.current === 0 ? 800 : 2200);
+      }
+    }
+    function loaded() { if (image.naturalWidth > 0) ready(); else failed(); }
+    function inspect(reason) {
+      if (!alive) return;
+      // Une coupure réseau peut être réparée sans quitter la ligue.
+      if (settled && reason === 'online' && image.naturalWidth === 0) { restart(true); return; }
+      if (settled) return;
+      if (!nearbyRef.current || document.visibilityState === 'hidden') { clearTimer(); return; }
+      if (image.complete) { if (image.naturalWidth > 0) ready(); else failed(); return; }
+      if (timer === null) timer = setTimeout(() => {
+        timer = null;
+        if (!alive || settled || !nearbyRef.current || document.visibilityState === 'hidden') return;
+        // Sans IntersectionObserver, ne pas relancer une photo encore hors écran en lazy loading.
+        const rect = containerRef.current?.getBoundingClientRect();
+        if (rect && rect.bottom >= -300 && rect.top <= window.innerHeight + 300) restart();
+      }, 15000);
+    }
+    image.addEventListener('load', loaded); image.addEventListener('error', failed);
+    const actions = {inspect, retry:() => restart(true)};
+    actionsRef.current = actions;
+    inspect(); // Le cache peut avoir terminé le chargement avant l'installation des écouteurs.
+    return () => {
+      alive = false; clearTimer();
+      image.removeEventListener('load', loaded); image.removeEventListener('error', failed);
+      if (actionsRef.current === actions) actionsRef.current = null;
+    };
+  }, [activated, attempt, photo]);
+  return <div ref={containerRef} className="standings-photo" aria-busy={activated && status === 'loading'} style={{width:'100%', height:'100%', position:'relative'}}>
+    {activated && <img key={attempt} ref={imageRef} src={photo} alt="" loading={typeof IntersectionObserver === 'undefined' ? 'lazy' : 'eager'} decoding="async"
+      style={{width:'100%', height:'100%', objectFit:'cover', objectPosition:'center', display:'block', opacity:status === 'ready' ? 1 : 0}} />}
+    {status !== 'ready' && <div style={{position:'absolute', inset:0, display:'flex', alignItems:'center', justifyContent:'center', padding:8, color:'var(--text-dim)', fontSize:11, textAlign:'center', pointerEvents:status === 'error' ? 'auto' : 'none'}}>
+      {status === 'error'
+        ? <button type="button" aria-label={'Réessayer la photo de ' + name} onClick={event => {event.stopPropagation(); actionsRef.current?.retry();}}
+            style={{border:'1px solid var(--gold-dim)', borderRadius:6, background:'var(--dark2)', color:'var(--gold2)', padding:'8px 10px', font:'inherit', cursor:'pointer'}}>↻ Réessayer la photo</button>
+        : <span aria-hidden="true">Chargement…</span>}
+    </div>}
+  </div>;
+}
+
+function LeaderboardRow({ rank, rankDiff, name, photo, badge:originalBadge, streakBadge, recentForm, pts, w, d, l, gf, ga, gp, bp, onClick, borderColor, noStatsToggle, flagCode, movementChances, recoverPhoto = false }) {
   const badge = movementChances?.confirmed === 'promoted'
     ? {label:'▲ PROMU', bg:'rgba(39,174,96,0.25)', color:'var(--green)'}
     : movementChances?.confirmed === 'relegated'
@@ -4915,7 +5033,7 @@ function LeaderboardRow({ rank, rankDiff, name, photo, badge:originalBadge, stre
       {/* Image */}
       <div className="photo-vignette" style={{ width:`clamp(96px, 40vw, ${PHOTO_W}px)`, flexShrink:0, overflow:'hidden', background:'var(--dark3)', cursor:'pointer', position:'relative' }} onClick={onClick}>
         {photo
-          ? <img src={photo} alt="" style={{ width:'100%', height:'100%', objectFit:'cover', objectPosition:'center', display:'block' }} />
+          ? (recoverPhoto ? <StandingsPhoto key={photo} photo={photo} name={name} /> : <img src={photo} alt="" style={{ width:'100%', height:'100%', objectFit:'cover', objectPosition:'center', display:'block' }} />)
           : <div style={{ width:'100%', height:'100%', display:'flex', alignItems:'center', justifyContent:'center', fontSize:28 }}>🚗</div>}
       </div>
 
@@ -12650,6 +12768,7 @@ function AppInner() {
                         {rank === 25 && <div className="zone-separator" />}
                         {rank === (total - 11) && <div className="zone-separator" />}
                         <LeaderboardRow
+                          recoverPhoto
                           movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={leagueName}
@@ -13223,6 +13342,7 @@ function AppInner() {
                         {rank === 13 && <div className="zone-separator" />}
                         {rank === (total - 15) && <div className="zone-separator" />}
                         <LeaderboardRow
+                          recoverPhoto
                           movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
@@ -13471,6 +13591,7 @@ function AppInner() {
                         {rank === 17 && <div className="zone-separator" />}
                         {rank === 49 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          recoverPhoto
                           movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
@@ -13714,6 +13835,7 @@ function AppInner() {
                         {rank === 17 && <div className="zone-separator" />}
                         {rank === 25 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          recoverPhoto
                           movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
@@ -13932,6 +14054,7 @@ function AppInner() {
                         {rank === 9 && <div className="zone-separator" />}
                         {rank === 17 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          recoverPhoto
                           movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
@@ -14150,6 +14273,7 @@ function AppInner() {
                         {rank === 17 && <div className="zone-separator" />}
                         {rank === 33 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          recoverPhoto
                           movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
@@ -14368,6 +14492,7 @@ function AppInner() {
                         {rank === 33 && <div className="zone-separator" />}
                         {rank === 49 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          recoverPhoto
                           movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
@@ -14586,6 +14711,7 @@ function AppInner() {
                         {rank === 17 && <div className="zone-separator" />}
                         {rank === 49 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          recoverPhoto
                           movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
@@ -14804,6 +14930,7 @@ function AppInner() {
                         {rank === 17 && <div className="zone-separator" />}
                         {rank === 25 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          recoverPhoto
                           movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
@@ -15022,6 +15149,7 @@ function AppInner() {
                         {rank === 9 && <div className="zone-separator" />}
                         {rank === 17 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          recoverPhoto
                           movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
@@ -15243,6 +15371,7 @@ function AppInner() {
                         {rank === numPromoCB + 1 && <div className="zone-separator" />}
                         {rank === relBoundaryCB + 1 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          recoverPhoto
                           movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
@@ -15464,6 +15593,7 @@ function AppInner() {
                         {rank === numPromoIM + 1 && <div className="zone-separator" />}
                         {rank === relBoundaryIM + 1 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          recoverPhoto
                           movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={'Successeurs'}
@@ -15678,6 +15808,7 @@ function AppInner() {
                         {rank === numPromo + 1 && <div className="zone-separator" />}
                         {numRel > 0 && rank === relBoundary + 1 && relBoundary !== numPromo && <div className="zone-separator" />}
                         <LeaderboardRow
+                          recoverPhoto
                           movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={leagueName}
@@ -15898,6 +16029,7 @@ function AppInner() {
                         <React.Fragment key={s.id}>
                         {rank === 5 && <div className="zone-separator" />}
                         <LeaderboardRow
+                          recoverPhoto
                           movementChances={movementForecast.rows[s.id]}
                           rank={rank} rankDiff={null}
                           carId={s.id} leagueName={leagueName}
