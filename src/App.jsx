@@ -18350,6 +18350,11 @@ function AppInner() {
       });
     });
     const topRegSeason = bestRegSeason.sort((a, b) => b.pts - a.pts).slice(0, 20);
+    // Un record minimum exige une saison régulière individuelle entièrement jouée.
+    // Réutiliser les saisons complètes, y compris celles à 0 point, sans recalculer les matchs.
+    const fewestPoints = [...completedDefensiveSeasons].sort((a, b) =>
+      a.pts - b.pts || a.diff - b.diff || a.gf - b.gf || a.season - b.season
+      || a.name.localeCompare(b.name, 'fr') || a.league.localeCompare(b.league, 'fr')).slice(0, 20);
     const topGoalsFor = [...bestRegSeason].sort((a, b) => b.gf - a.gf).slice(0, 20);
     const topGoalsAgainst = [...bestRegSeason].sort((a, b) => b.ga - a.ga).slice(0, 20);
     const fewestGoalsAgainst = completedDefensiveSeasons.sort((a, b) => a.ga - b.ga || b.pts - a.pts || a.season - b.season || a.name.localeCompare(b.name, 'fr')).slice(0, 20);
@@ -18526,6 +18531,15 @@ function AppInner() {
             <td style={{ padding:'8px 6px',fontFamily:"'Bebas Neue',sans-serif",fontSize:18,letterSpacing:1 }}>{e.name}</td>
             <td style={{ padding:'8px 6px',fontSize:12,color:'var(--text-dim)' }}>S{e.season} · {e.league.replace('Voitures ','V')} · {e.w}V {e.d}N {e.l}D</td>
             <td style={{ padding:'8px 12px',textAlign:'right',fontFamily:"'Bebas Neue',sans-serif",fontSize:24,color:'var(--gold)',...glowStat }}>{e.pts} pts</td>
+          </tr>
+        )} />
+        <ExpandableSection id="fewest-points" title="📉 Moins de Points (saison)" accent="#e74c3c" rows={fewestPoints} renderRow={(e, i) => (
+          <tr key={`${e.carId}-${e.season}-${e.league}-fewest-points`} style={{ cursor:'pointer' }} onClick={() => openProfile(e.name, e.carId)}>
+            <td style={{ width:36,textAlign:'center',fontFamily:"'Bebas Neue',sans-serif",fontSize:20,color:i===0?'#e74c3c':'var(--text-dim)',padding:'8px 6px' }}>{i+1}</td>
+            <td style={{ padding:'4px 6px',width:100 }}><div style={{ width:90,height:60,borderRadius:4,border:'1px solid var(--border)',background:'var(--dark3)',overflow:'hidden',display:'flex',alignItems:'center',justifyContent:'center' }}>{(() => { const p = (e.carId && getCarPhoto(e.carId)) || getCarPhotoByName(e.name); return p ? <img src={p} style={{ width:'100%',height:'100%',objectFit:'contain' }} /> : <span style={{ fontSize:24 }}>🚗</span>; })()}</div></td>
+            <td style={{ padding:'8px 6px',fontFamily:"'Bebas Neue',sans-serif",fontSize:18,letterSpacing:1 }}>{e.name}</td>
+            <td style={{ padding:'8px 6px',fontSize:12,color:'var(--text-dim)' }}>S{e.season} · {e.league.replace('Voitures ','V')} · {e.w}V {e.d}N {e.l}D</td>
+            <td style={{ padding:'8px 12px',textAlign:'right',fontFamily:"'Bebas Neue',sans-serif",fontSize:24,color:'#e74c3c' }}>{e.pts} pts</td>
           </tr>
         )} />
         <ExpandableSection id="gf" title="⚽ Plus de Buts Marqués (saison)" accent="var(--green)" rows={topGoalsFor} renderRow={(e, i) => (
