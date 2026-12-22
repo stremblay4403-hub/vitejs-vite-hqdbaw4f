@@ -246,6 +246,117 @@ function namesMatch(a, b) {
   return al === bl || al === rb || ra === bl || ra === rb;
 }
 
+// Les identifiants réels ne doivent jamais hériter de la carrière d'un homonyme.
+function isStoredCarId(id) {
+  return typeof id === 'string' && !!id && !/^(?:hist-|hist-all:|byname-)/.test(id);
+}
+function profileEntryMatchesCar(entry, carId, name) {
+  return carId ? entry.id === carId : !!name && namesMatch(entry.name, name);
+}
+
+// L'historique S1–S32 appartient aux voitures déjà présentes au passage à S33.
+// Une voiture créée ensuite conserve sa propre identité même si elle reprend un ancien nom.
+// Ce registre est calculé en lecture seule : aucun point ni document historique n'est déplacé.
+function buildHistoricalCarOwners(state, historicalBonus, retiredCars = []) {
+  const cars = new Map();
+  const seedIds = new Set();
+  const add = (entry, season, leagueName, seeded) => {
+    if (!entry?.id || !entry.name) return;
+    if (!cars.has(entry.id)) cars.set(entry.id, {id:entry.id, name:entry.name, names:new Set(), seedNames:new Set(), seedLeagues:new Set(), lastSeason:-Infinity});
+    const car = cars.get(entry.id);
+    car.names.add(entry.name);
+    if (season >= car.lastSeason) { car.name = entry.name; car.lastSeason = season; }
+    if (seeded) { seedIds.add(entry.id); car.seedNames.add(entry.name); car.seedLeagues.add(leagueName); }
+  };
+  for (const season of state?.seasons || []) {
+    for (const [leagueName, league] of Object.entries(season.leagues || {})) {
+      for (const car of league?.cars || []) add(car, season.season, leagueName, season.season <= 33);
+      for (const car of league?.queue || []) add(car, season.season, leagueName, false);
+    }
+  }
+  for (const map of Object.values(state?.nameMap || {})) for (const [id, originalName] of Object.entries(map || {})) {
+    if (cars.has(id) && typeof originalName === 'string') cars.get(id).names.add(originalName);
+  }
+  const normalized = value => String(value || '').trim().toLowerCase();
+  const nameTokens = name => new Set([normalized(name), normalized(resolveHistName(name))]);
+  const nameIndex = new Map();
+  for (const id of seedIds) for (const name of cars.get(id).names) for (const token of nameTokens(name)) {
+    if (!nameIndex.has(token)) nameIndex.set(token, new Set());
+    nameIndex.get(token).add(id);
+  }
+  const owners = {}, byCar = {};
+  for (const [leagueName, records] of Object.entries(historicalBonus || {})) {
+    owners[leagueName] = {}; byCar[leagueName] = {};
+    for (const record of records) {
+      const originalName = record.name;
+      const displayName = state?.histOverrides?.[leagueName]?.[originalName] || originalName;
+      let bestScore = -1, bestIds = [];
+      const candidateIds = new Set();
+      for (const token of [...nameTokens(originalName), ...nameTokens(displayName)]) {
+        for (const id of nameIndex.get(token) || []) candidateIds.add(id);
+      }
+      for (const id of candidateIds) {
+        const car = cars.get(id);
+        const exactSeed = [...car.seedNames].some(name => normalized(name) === normalized(originalName));
+        const exactKnown = [...car.names].some(name => normalized(name) === normalized(originalName));
+        const exactDisplay = [...car.names].some(name => normalized(name) === normalized(displayName));
+        const alias = [...car.names].some(name => namesMatch(name, originalName) || namesMatch(name, displayName));
+        if (!exactSeed && !exactKnown && !exactDisplay && !alias) continue;
+        const score = (exactSeed ? 100 : exactKnown ? 80 : exactDisplay ? 60 : 40) + (car.seedLeagues.has(leagueName) ? 10 : 0);
+        if (score > bestScore) { bestScore = score; bestIds = [id]; }
+        else if (score === bestScore) bestIds.push(id);
+      }
+      // Une ambiguïté reste une entrée d'archive distincte ; elle n'est jamais donnée à deux fiches.
+      let owner = bestIds.length === 1 ? bestIds[0] : null;
+      if (!bestIds.length) {
+        const retired = retiredCars.filter(car => namesMatch(car.name, originalName) || namesMatch(car.name, displayName));
+        if (retired.length === 1) owner = retired[0].photoKey;
+      }
+      owners[leagueName][originalName] = owner;
+      if (owner) (byCar[leagueName][owner] ||= []).push({...record, name:displayName, historicalKey:originalName});
+    }
+  }
+  return {byLeague:owners, byCar, carsById:Object.fromEntries([...cars].map(([id, car]) => [id, {id, name:car.name}]))};
+}
+
+// Renommer une identité ne renomme jamais le palmarès d'une autre voiture homonyme.
+function renameStoredCarById(state, carId, requestedName, historicalBonus, retiredCars = []) {
+  const name = String(requestedName || '').trim();
+  if (!isStoredCarId(carId) || !name) return state;
+  const owners = buildHistoricalCarOwners(state, historicalBonus, retiredCars);
+  const nameMap = {...(state.nameMap || {})};
+  let changed = false;
+  const seasons = (state.seasons || []).map(season => {
+    let seasonChanged = false;
+    const leagues = {...season.leagues};
+    for (const [leagueName, league] of Object.entries(season.leagues || {})) {
+      if (!league) continue;
+      let updated = league;
+      for (const field of ['cars','queue']) {
+        const matching = (league[field] || []).find(car => car.id === carId);
+        if (!matching) continue;
+        if (!nameMap[leagueName]?.[carId]) nameMap[leagueName] = {...nameMap[leagueName], [carId]:matching.name};
+        if (matching.name !== name) {
+          updated = {...updated, [field]:league[field].map(car => car.id === carId ? {...car, name} : car)};
+          seasonChanged = true;
+        }
+      }
+      leagues[leagueName] = updated;
+    }
+    if (!seasonChanged) return season;
+    changed = true;
+    return {...season, leagues};
+  });
+  if (!changed) return state;
+  const histOverrides = {...(state.histOverrides || {})};
+  for (const [leagueName, assignments] of Object.entries(owners.byLeague)) {
+    for (const [historicalKey, ownerId] of Object.entries(assignments)) if (ownerId === carId) {
+      histOverrides[leagueName] = {...histOverrides[leagueName], [historicalKey]:name};
+    }
+  }
+  return {...state, seasons, nameMap, histOverrides};
+}
+
 function genId() {
   return Math.random().toString(36).slice(2, 9);
 }
@@ -6628,12 +6739,15 @@ function AppInner() {
       fresh.seasons.push(initSeason(33));
       setDb(fresh, 'remote');
     } else {
-      const migrations = { 'Q6': 'Q6 E-Tron' };
+      // Ancienne correction Q6 : limitée aux identifiants déjà présents dans les premières saisons.
+      // Une nouvelle Audi Q6 ajoutée à une ligue auxiliaire ne doit jamais être renommée.
+      const legacyQ6Ids = new Set(saved.seasons.filter(s => s.season <= 33).flatMap(s =>
+        LEAGUES.flatMap(l => (s.leagues?.[l]?.cars || []).filter(c => namesMatch(c.name, 'Q6 E-Tron')).map(c => c.id))));
       saved.seasons.forEach(s => {
         Object.values(s.leagues || {}).forEach(league => {
           if (!league) return;
           (league.cars || []).forEach(car => {
-            if (migrations[car.name]) car.name = migrations[car.name];
+            if (car.name === 'Q6' && legacyQ6Ids.has(car.id)) car.name = 'Q6 E-Tron';
           });
           // Décompresser les matchs selon le format stocké :
           // - Ancien format objet {h,a,hg,ag} → rétrocompatibilité
@@ -7565,9 +7679,9 @@ function AppInner() {
         const car = l.cars.find(c => c.id === last.id);
         lastPlacers.push(car);
         if (car) {
-          const bonusEntry = allBonus.find(e => e.id === car.id || namesMatch(e.name, car.name));
+          const bonusEntry = allBonus.find(e => e.id === car.id);
           const totalPts = bonusEntry?.total || 0;
-          const combinedRankIdx = combinedSorted.findIndex(e => e.ids.includes(car.id) || namesMatch(e.name, car.name));
+          const combinedRankIdx = combinedSorted.findIndex(e => e.ids.includes(car.id));
           const info = computeCarSimpleInfo(car.id, car.name, currentSeason.season, totalPts);
           dangerCars.push({ ...car, group: g, photo: getCarPhoto(car.id),
             gp: last.gp, w: last.w, d: last.d, l: last.l, gf: last.gf, ga: last.ga, pts: last.pts,
@@ -8818,31 +8932,8 @@ function AppInner() {
   }
 
   function renameCarEverywhere(leagueName, carId, oldName, newName) {
-    if (!newName || newName.trim() === oldName.trim()) return;
-    newName = newName.trim();
-
-    setDb(prev => {
-      const next = { ...prev, seasons: prev.seasons.map((s, i) => i === prev.currentSeasonIdx ? JSON.parse(JSON.stringify(s)) : s) };
-      next.seasons.forEach(s => {
-        const league = s.leagues[leagueName];
-        if (!league) return;
-        league.cars.forEach(c => {
-          if (c.id === carId) c.name = newName;
-        });
-      });
-      if (!next.histOverrides) next.histOverrides = {};
-      if (!next.histOverrides[leagueName]) next.histOverrides[leagueName] = {};
-      const existing = Object.entries(next.histOverrides[leagueName]).find(([,v]) => v === oldName);
-      if (existing) {
-        next.histOverrides[leagueName][existing[0]] = newName;
-      } else {
-        next.histOverrides[leagueName][oldName] = newName;
-      }
-      if (!next.nameMap) next.nameMap = {};
-      if (!next.nameMap[leagueName]) next.nameMap[leagueName] = {};
-      next.nameMap[leagueName][carId] = next.nameMap[leagueName][carId] || oldName;
-      return next;
-    });
+    if (isPublicModeRef.current || !newName || newName.trim() === oldName.trim()) return;
+    setDb(prev => renameStoredCarById(prev, carId, newName, HISTORICAL_DATA.historicalBonus, RIP_CARS));
   }
 
   function downloadSafetyBackup(reason = 'export', snapshot = dbRef.current || db) {
@@ -8942,22 +9033,29 @@ function AppInner() {
   // l'identifiant Firebase de la voiture, même si elle a quitté les quatre ligues principales.
   function findProfileCarEntry(requestedId, name, preferredLeague) {
     const leagues = [...new Set([preferredLeague, ...LEAGUES, ...AUXILIARY_LEAGUES].filter(Boolean))];
-    let nameMatch = null;
-    let brandedMatch = null;
+    let targetId = requestedId;
+    if (!isStoredCarId(requestedId) && name) {
+      const owners = new Set();
+      for (const l of LEAGUES) for (const entry of getHistLeague(l)) {
+        if (!namesMatch(entry.name, name) && !namesMatch(entry.historicalKey, name)) continue;
+        const owner = historicalCarOwners.byLeague[l]?.[entry.historicalKey];
+        if (owner) owners.add(owner);
+      }
+      if (owners.size === 1) targetId = [...owners][0];
+    }
+    let nameMatch = null, brandedMatch = null;
     for (let si = db.seasons.length - 1; si >= 0; si--) {
-      const season = db.seasons[si];
-      for (const leagueName of leagues) {
-        for (const entry of season.leagues[leagueName]?.cars || []) {
-          const found = { leagueName, carId: entry.id, name: entry.name };
-          if (requestedId && entry.id === requestedId) return found;
-          if (name && namesMatch(entry.name, name)) {
-            if (!nameMatch) nameMatch = found;
-            if (!brandedMatch && db.brands?.[entry.id]) brandedMatch = found;
-          }
+      for (const leagueName of leagues) for (const entry of db.seasons[si].leagues[leagueName]?.cars || []) {
+        const found = {leagueName, carId:entry.id, name:entry.name};
+        if (targetId && entry.id === targetId) return found;
+        // Un identifiant fourni reste exclusif, même quand son nom est réutilisé ailleurs.
+        if (!requestedId && name && namesMatch(entry.name, name)) {
+          if (!nameMatch) nameMatch = found;
+          if (!brandedMatch && db.brands?.[entry.id]) brandedMatch = found;
         }
       }
     }
-    return brandedMatch || nameMatch;
+    return requestedId ? null : brandedMatch || nameMatch;
   }
   function getGroupCars(l, g) { return getLeague(l)?.cars?.filter(c => c.group === g) || []; }
   function getGroupMatches(l, g) { return getLeague(l)?.groupResults?.[g] || []; }
@@ -8980,19 +9078,28 @@ function AppInner() {
     );
   }
 
+  const historicalCarOwners = React.useMemo(() =>
+    buildHistoricalCarOwners(db, HISTORICAL_DATA.historicalBonus, RIP_CARS),
+    [db.seasons, db.nameMap, db.histOverrides]);
+
+  function getCarHistoricalEntry(leagueName, carId, name) {
+    if (isStoredCarId(carId) || String(carId || '').startsWith('byname-')) {
+      return historicalCarOwners.byCar[leagueName]?.[carId]?.[0];
+    }
+    return getHistLeague(leagueName).find(entry => namesMatch(entry.name, name || '') || namesMatch(entry.historicalKey, name || ''));
+  }
+
   function getHistLeague(leagueName) {
     const overrides = db.histOverrides?.[leagueName] || {};
     const base = HISTORICAL_DATA.historicalBonus[leagueName] || [];
     return base.map(car => {
       const newName = overrides[car.name];
-      return newName ? { ...car, name: newName } : car;
+      return { ...car, name:newName || car.name, historicalKey:car.name };
     });
   }
 
   function computeAllSeasonsBonus(leagueName) {
     const totalMap = {}; // carId → { name, total, bySeason }
-    const nameMap = db.nameMap?.[leagueName] || {};
-
     const currentLeague = currentSeason.leagues[leagueName];
     if (currentLeague) {
       currentLeague.cars.forEach(car => {
@@ -9034,10 +9141,11 @@ function AppInner() {
 
     const histLeague = getHistLeague(leagueName);
     histLeague.forEach(histCar => {
-      const match = Object.values(totalMap).find(e => {
-        const origName = nameMap[e.id] || e.name;
-        return namesMatch(origName, histCar.name) || namesMatch(e.name, histCar.name);
-      });
+      const ownerId = historicalCarOwners.byLeague[leagueName]?.[histCar.historicalKey];
+      if (isStoredCarId(ownerId) && !totalMap[ownerId]) {
+        totalMap[ownerId] = {id:ownerId, name:historicalCarOwners.carsById[ownerId]?.name || histCar.name, total:0, bySeason:{}, appChampions:[], appRelegated:[]};
+      }
+      const match = ownerId ? totalMap[ownerId] : null;
       if (match) {
         Object.entries(histCar.bySeason).forEach(([s, pts]) => {
           match.bySeason[`hist-S${s}`] = pts;
@@ -9050,6 +9158,7 @@ function AppInner() {
           id: `hist-${histCar.name}`,
           name: histCar.name,
           histLeagueName: leagueName,
+          historicalOwnerId: ownerId || null,
           total: histCar.total,
           bySeason: Object.fromEntries(Object.entries(histCar.bySeason).map(([s,p]) => [`hist-S${s}`, p])),
           histChampions: histCar.champions || [],
@@ -9105,14 +9214,11 @@ function AppInner() {
       });
     });
 
-    // 3) Ajoute le bonus historique pré-app (l'ère d'avant S33, rattaché par nom)
+    // 3) Ajoute le bonus historique pré-app à son propriétaire identifié en S33
     //    Ces titres proviennent tous des 4 ligues principales (seule ère couverte par l'historique)
     LEAGUES.forEach(l => {
-      const histLeagueData = getHistLeague(l);
-      const nameMap = db.nameMap?.[l] || {};
       Object.values(perId).forEach(car => {
-        const histLookupName = nameMap[car.id] || car.name;
-        const found = histLeagueData.find(c => namesMatch(c.name, histLookupName) || namesMatch(c.name, car.name));
+        const found = getCarHistoricalEntry(l, car.id, car.name);
         if (found) {
           car.total += found.total || 0;
           const histTitles = (found.champions || []).length;
@@ -9214,11 +9320,8 @@ function AppInner() {
     });
 
     LEAGUES.forEach(l => {
-      const histLeagueData = getHistLeague(l);
-      const nameMap = db.nameMap?.[l] || {};
       Object.values(perId).forEach(car => {
-        const histLookupName = nameMap[car.id] || car.name;
-        const found = histLeagueData.find(c => namesMatch(c.name, histLookupName) || namesMatch(c.name, car.name));
+        const found = getCarHistoricalEntry(l, car.id, car.name);
         if (found) {
           car.total += found.total || 0;
           car.titles += (found.champions || []).length;
@@ -10285,7 +10388,7 @@ function AppInner() {
       for (const ln of ALL_L) {
         const lg = s.leagues[ln];
         if (!lg) continue;
-        if (lg.cars.find(c => c.id === carId || namesMatch(c.name, effectiveName))) return ln;
+        if (lg.cars.find(c => profileEntryMatchesCar(c, carId, effectiveName))) return ln;
       }
       return null;
     };
@@ -10295,8 +10398,7 @@ function AppInner() {
     const mainNums = new Set();
     pastSeasons.forEach(s => { const ln = getLn(s); if (ln && LEAGUES.includes(ln)) mainNums.add(s.season); });
     LEAGUES.forEach(ln => {
-      const histCars = HISTORICAL_DATA.historicalBonus[ln] || [];
-      const hc = histCars.find(c => namesMatch(c.name, effectiveName));
+      const hc = getCarHistoricalEntry(ln, carId, effectiveName);
       if (hc) Object.keys(hc.bySeason || {}).forEach(n => mainNums.add(Number(n)));
     });
     const sortedMain = [...mainNums].sort((a, b) => b - a);
@@ -10318,7 +10420,7 @@ function AppInner() {
         const ln = getLn(lastSeasonObj);
         if (ln && LEAGUES.includes(ln)) {
           const lg = lastSeasonObj.leagues[ln];
-          const carEntry = lg.cars.find(c => c.id === carId || namesMatch(c.name, effectiveName));
+          const carEntry = lg.cars.find(c => profileEntryMatchesCar(c, carId, effectiveName));
           if (carEntry) {
             const grp = carEntry.group;
             const groupCarsS = lg.cars.filter(c => c.group === grp);
@@ -10340,8 +10442,7 @@ function AppInner() {
     // Séries de playoffs / points annexes consécutives (mêmes seuils que partout ailleurs : 3 pts S30+, 1 pt avant)
     const bpBySeason = {};
     LEAGUES.forEach(ln => {
-      const histCars = HISTORICAL_DATA.historicalBonus[ln] || [];
-      const hc = histCars.find(c => namesMatch(c.name, effectiveName));
+      const hc = getCarHistoricalEntry(ln, carId, effectiveName);
       if (hc) Object.entries(hc.bySeason || {}).forEach(([n, pts]) => { bpBySeason[Number(n)] = (bpBySeason[Number(n)] || 0) + pts; });
     });
     pastSeasons.forEach(s => {
@@ -10530,7 +10631,7 @@ function AppInner() {
     const cars = React.useMemo(() => {
       try {
         return groupCars.map(c => {
-          const entry = allBonus.find(e => e.id === c.id || namesMatch(e.name, c.name));
+          const entry = allBonus.find(e => e.id === c.id);
           const totalPts = entry?.total || 0;
           const titleCount = (entry?.appChampions?.length || 0) + (entry?.histChampions?.length || 0);
           const info = computeCarSimpleInfo(c.id, c.name, seasonNum, totalPts);
@@ -11651,7 +11752,7 @@ function AppInner() {
     const effectiveName = car?.name || histName || matchedCar?.name;
     if (!effectiveName) return null;
     const resolvedCarId = carId;
-    const photo = getCarPhoto(carId) || (exactCatalogId ? null : getCarPhotoByName(effectiveName));
+    const photo = getCarPhoto(carId) || (exactCatalogId || isStoredCarId(carId) ? null : getCarPhotoByName(effectiveName));
 
     let totalW = 0, totalD = 0, totalL = 0, totalGF = 0, totalGA = 0, totalGP = 0;
     let totalBonusPts = 0, champCount = 0, relCount = 0;
@@ -11682,7 +11783,7 @@ function AppInner() {
       for (const ln of ALL_PROFILE_LEAGUES) {
         const lg = s.leagues[ln];
         if (!lg) continue;
-        const entry = lg.cars.find(c => c.id === carId || c.id === resolvedCarId || namesMatch(c.name, effectiveName));
+        const entry = lg.cars.find(c => profileEntryMatchesCar(c, carId, effectiveName));
         if (entry) { foundLn = ln; lid = entry.id; break; }
       }
       if (!foundLn) return;
@@ -11703,11 +11804,8 @@ function AppInner() {
 
     const histByLeague = {};
     let histTotalPts = 0;
-    const nameMap = db.nameMap?.[leagueName] || {};
-    const histLookupName = nameMap[carId] || effectiveName;
     LEAGUES.forEach(l => {
-      const histLeagueData = getHistLeague(l);
-      const found = histLeagueData.find(c => namesMatch(c.name, histLookupName) || namesMatch(c.name, effectiveName));
+      const found = getCarHistoricalEntry(l, carId, effectiveName);
       if (found) {
         histByLeague[l] = found;
         histTotalPts += found.total || 0;
@@ -11734,7 +11832,7 @@ function AppInner() {
       for (const ln of ALL_PROFILE_LEAGUES) {
         const lg = s.leagues[ln];
         if (!lg) continue;
-        const entry = lg.cars.find(c => c.id === carId || namesMatch(c.name, effectiveName));
+        const entry = lg.cars.find(c => profileEntryMatchesCar(c, carId, effectiveName));
         if (entry) { foundLn = ln; lid = entry.id; break; }
       }
       if (!foundLn) return;
@@ -11766,8 +11864,7 @@ function AppInner() {
     // incluant l'historique S1-S29 via HISTORICAL_DATA.historicalBonus
     const bpBySeason = {};
     LEAGUES.forEach(ln => {
-      const histCars = HISTORICAL_DATA.historicalBonus[ln] || [];
-      const histCar = histCars.find(c => c.name === effectiveName);
+      const histCar = getCarHistoricalEntry(ln, carId, effectiveName);
       if (histCar) {
         Object.entries(histCar.bySeason || {}).forEach(([sNum, bp]) => {
           const n = Number(sNum);
@@ -11789,8 +11886,7 @@ function AppInner() {
       if (ln && LEAGUES.includes(ln)) mainSeasonNums.add(s.season);
     });
     LEAGUES.forEach(ln => {
-      const histCars = HISTORICAL_DATA.historicalBonus[ln] || [];
-      const histCar = histCars.find(c => c.name === effectiveName);
+      const histCar = getCarHistoricalEntry(ln, carId, effectiveName);
       if (histCar) Object.keys(histCar.bySeason || {}).forEach(n => mainSeasonNums.add(Number(n)));
     });
     const sortedMainNums = [...mainSeasonNums].sort((a, b) => b - a);
@@ -11856,7 +11952,7 @@ function AppInner() {
       for (const l of LEAGUES) {
         const lg = currentSeason.leagues[l];
         if (!lg) continue;
-        const entry = lg.cars.find(c => c.id === carId || namesMatch(c.name, effectiveName));
+        const entry = lg.cars.find(c => profileEntryMatchesCar(c, carId, effectiveName));
         if (entry) { curLeagueName = l; curGroup = entry.group; curCarId = entry.id; break; }
       }
       if (!curLeagueName || curGroup === undefined || curGroup === null) return null;
@@ -11894,7 +11990,7 @@ function AppInner() {
                 for (const l of [...LEAGUES, ...AUXILIARY_LEAGUES]) {
                   const league = currentSeason.leagues[l];
                   if (!league) continue;
-                  const c = league.cars.find(c => c.id === carId || c.name.toLowerCase() === effectiveName.toLowerCase());
+                  const c = league.cars.find(c => profileEntryMatchesCar(c, carId, effectiveName));
                   if (c) { foundLeague = l; break; }
                 }
                 return foundLeague || leagueName;
@@ -12150,7 +12246,7 @@ function AppInner() {
                   for (const ln of ALL_PROFILE_LEAGUES) {
                     const lg = s.leagues[ln];
                     if (!lg) continue;
-                    const entry = lg.cars.find(c => c.id === carId || namesMatch(c.name, effectiveName));
+                    const entry = lg.cars.find(c => profileEntryMatchesCar(c, carId, effectiveName));
                     if (entry) { foundLn = ln; lid = entry.id; carInSeason = entry; break; }
                   }
                   if (!foundLn) return null;
@@ -12292,18 +12388,10 @@ function AppInner() {
     const entries = LEAGUES.flatMap(leagueName =>
       computeAllSeasonsBonus(leagueName).map(entry => ({ ...entry, sourceLeague:leagueName }))
     );
-    const byName = new Map();
-    entries.filter(e => !e.historicalOnly).forEach(e => {
-      const key = e.name.trim().toLowerCase();
-      if (!byName.has(key)) byName.set(key, new Set());
-      byName.get(key).add(e.id);
-    });
     const combined = new Map();
     entries.forEach(e => {
       const nameKey = e.name.trim().toLowerCase();
-      const ids = byName.get(nameKey);
-      const key = !e.historicalOnly ? e.id : ids?.size === 1
-        ? [...ids][0] : 'hist-all:' + (ids?.size > 1 ? e.sourceLeague + ':' : '') + nameKey;
+      const key = !e.historicalOnly ? e.id : e.historicalOwnerId || 'hist-all:' + nameKey;
       if (!combined.has(key)) combined.set(key, { ...e, id:e.historicalOnly ? key : e.id, profileId:e.id, total:0, bySeason:{},
         histChampions:[], histRelegated:[], appChampions:[], appRelegated:[] });
       const row = combined.get(key);
